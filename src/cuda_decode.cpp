@@ -951,13 +951,10 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             for (int y = 1; y < H - 2; y += 11) {
                 const unsigned short *row =
                     buf + (size_t)(y + top) * pitch2 + left;
-                int take = 0;
-                for (int x = 2; x < W - 3; x += 2) {
-                    int c0 = FcOf(filters, y, x);
-                    if (c0 != 1 && c0 != 3) continue;
-                    int c1 = FcOf(filters, y, x + 2);
-                    if (c1 != 1 && c1 != 3) continue;
-                    if ((take++ & 3) != 0) continue;
+                // For Bayer, all even columns in this row have the same phase.
+                // Sample exactly the old every-fourth pair without the skipped work.
+                if(!(FcOf(filters,y,2)&1))continue;
+                for (int x=2;x<W-3;x+=8) {
                     int d = (int)row[x + 2] - (int)row[x];
                     if (d < 0) d = -d;
                     if (d > 1023) d = 1023;

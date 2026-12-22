@@ -58,6 +58,26 @@ public:
         }
     }
 
+    // Keep the current frame and the complete active prefetch window.
+    // Outside it, retire cold GPU frames before the next upload exhausts
+    // the shared texture budget. Host-only cache entries are unaffected.
+    void ReserveShared(size_t capacity, size_t frame, const std::vector<std::wstring>& keep) {
+        if(!frame||capacity<frame)return;
+        size_t used=0;
+        for(const auto &kv:map_)if(kv.second->texture)
+            used+=size_t(kv.second->w)*kv.second->h*4;
+        const size_t target=capacity-std::min(capacity,frame*2);
+        if(used<=target)return;
+        std::vector<std::wstring> discard;
+        for(auto it=lru_.rbegin();it!=lru_.rend()&&used>target;++it){
+            const auto &im=map_.at(*it);
+            if(!im->texture||*it==pinned_||std::find(keep.begin(),keep.end(),*it)!=keep.end())continue;
+            used-=size_t(im->w)*im->h*4;
+            discard.push_back(*it);
+        }
+        for(const auto &k:discard)Erase(k);
+    }
+
     void Clear() {
         map_.clear();
         lru_.clear();

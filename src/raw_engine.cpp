@@ -11,6 +11,8 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <mutex>
+#include <array>
 #include <vector>
 
 using namespace std::chrono;
@@ -499,11 +501,26 @@ static double AgxSigmoid(double x) {
 }
 
 void BuildAgxYLut(float sceneGain, std::vector<float> &yLut) {
-    yLut.resize(69632);
     if (!(sceneGain > 0.0f)) sceneGain = 1.0f;
+    // Curve depends only on the exact gain. Bound host storage to 8.5 MiB.
+    struct Entry {float gain=0; std::vector<float> values;};
+    static std::array<Entry,32> cache;
+    static size_t victim=0;
+    static std::mutex mu;
+    {
+        std::lock_guard<std::mutex> guard(mu);
+        for(const auto &e:cache)if(e.gain==sceneGain){
+            yLut=e.values;
+            return;
+        }
+    }
+    yLut.resize(69632);
     // 场景曝光增益与 +0.7EV baseline exposure 一起折进 log2 输入：
     // 增益作用在 AgX 场景线性域，而不是先裁到 0..1 再放大。
     const double exposure = std::exp2(0.7) * (double)sceneGain;
+    // Preserve all arithmetic and per-entry rounding. Only split independent indices.
+    int lanes=std::clamp(omp_get_num_procs()/4,1,8);
+#pragma omp parallel for schedule(static) num_threads(lanes) if(lanes>1)
     for (int i = 0; i < 69632; ++i) {
         const double v = i<65536 ? double(i)/65535.0 : 1.0+(i-65535)/1024.0;
         // yLut：线性通道 -> log2 -> sigmoid -> 2.4 线性化
@@ -525,6 +542,10 @@ void BuildAgxYLut(float sceneGain, std::vector<float> &yLut) {
         if (y > 1.0) y = 1.0;
         yLut[i] = (float)y;
     }
+    std::lock_guard<std::mutex> guard(mu);
+    auto &slot=cache[victim++%cache.size()];
+    slot.values=yLut;
+    slot.gain=sceneGain;
 }
 
 const std::vector<uint16_t> &GetAgxOetf() {

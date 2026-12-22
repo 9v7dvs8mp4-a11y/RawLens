@@ -283,6 +283,7 @@ struct Frame {
 } // namespace
 std::shared_ptr<ID3D11Device> ComputeDevice(){return processor().device;}
 const std::wstring& ComputeName(){return processor().name;}
+size_t ComputeShareLimit(){return processor().limit;}
 bool PreferCuda(){return !processor().force&&!processor().off&&GetCudaInfo().available;}
 bool GpuAvailable(){return PreferCuda()||bool(ComputeDevice());}
 

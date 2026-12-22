@@ -5,6 +5,7 @@ class LibRaw;
 namespace profile {struct Correction;}
 std::shared_ptr<ID3D11Device> ComputeDevice();
 const std::wstring& ComputeName();
+size_t ComputeShareLimit();
 bool PreferCuda();
 bool GpuAvailable();
 bool ComputeDecodeRaw(LibRaw&,const DecodeOptions&,const std::atomic<int>*,int,

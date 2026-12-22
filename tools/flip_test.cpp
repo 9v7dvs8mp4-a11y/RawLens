@@ -1,0 +1,58 @@
+#include "app.h"
+#include "menu_skin.h"
+#include <chrono>
+static double NowMs(){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static App* instance;
+struct MenuTest {
+    static int index(App&a){return a.current_;}
+    static int count(App&a){return int(a.files_.size());}
+    static bool shared(App&a){return bool(a.image_->texture);}
+    static bool ready(App& a){return a.image_ && !a.loading_ && a.imagePath_==a.CurrentPath();}
+};
+static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(!instance)return DefWindowProcW(h,m,w,l);
+    if(m==WM_PAINT){instance->OnPaint();return 0;}
+    return instance->HandleMessage(m,w,l);
+}
+int wmain(int argc,wchar_t**argv){
+    if(argc<2 || !GetEnvironmentVariableW(L"RAWLENS_TEST_COPIES",nullptr,0))return 1;
+    for(auto f:{L"rawlens.ini",L"rawlens_tags.tsv"})
+        if(GetFileAttributesW(JoinPath(ExeDir(),f).c_str())==INVALID_FILE_ATTRIBUTES)return 1;
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    WNDCLASSW wc{}; wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RawLensSmoke";
+    wc.lpfnWndProc=proc;RegisterClassW(&wc);
+    HWND h=CreateWindowExW(0,wc.lpszClassName,L"Test",WS_POPUP,0,0,1300,800,nullptr,nullptr,wc.hInstance,nullptr);
+    App app;
+
+    if(!h||!app.Init(h,argv[1]))return 2;
+    instance=&app;
+    auto wait=[&](int i){
+        double start=NowMs();
+        do{
+            MSG msg;
+            while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+                if(msg.message==WM_QUIT)return false;
+                DispatchMessageW(&msg);
+                if(MenuTest::index(app)==i && MenuTest::ready(app))break;
+            }
+            if(MenuTest::index(app)==i && MenuTest::ready(app)){
+                SendMessageW(h,WM_PAINT,0,0);
+                return true;
+            }
+            MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
+        }while(NowMs()-start<15000);
+        return false;
+    };
+    if(!wait(0))return 3;
+    int n=MenuTest::count(app);
+    if(n<3)return 4;
+    printf("frame,ms,shared\n");
+    for(int i=1;i<n;i++){
+        double start=NowMs();
+        SendMessageW(h,WM_KEYDOWN,VK_RIGHT,0);
+        if(!wait(i))return 5;
+        printf("%d,%.3f,%d\n",i,NowMs()-start,int(MenuTest::shared(app)));fflush(stdout);
+    }
+    DestroyWindow(h);instance=nullptr;
+    return 0;
+}

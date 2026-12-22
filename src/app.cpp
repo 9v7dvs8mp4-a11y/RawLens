@@ -1874,17 +1874,17 @@ void App::SelectFile(int index, bool force) {
             decodeWorker_.Cancel();
         } else if (rapid) {
             // 快速连翻：主解码线程可能正卡在一张已经翻过去的图的解包上，
-            // 此时立刻发起新解码只会排在它后面。等按键停稳约 70ms 再解码，
+            // 此时立刻发起新解码只会排在它后面。等按键停稳约 18ms 再解码，
             // 让最后一张图的解包尽快开始。
             decodeDebounce_ = true;
-            decodeDebounceUntil_ = now + 70;
-            SetTimer(hwnd_, 4, 25, nullptr);
+            decodeDebounceUntil_ = now + 18;
+            SetTimer(hwnd_, 4, 18, nullptr);
             PfLog(L"select idx=%d miss deferred %ls", index, path.c_str());
         } else {
             decodeDebounce_ = false;
             KillTimer(hwnd_, 4);
             decodeWorker_.Request(path, opts, decodeGen_.load(), false);
-            SetTimer(hwnd_,7,25,nullptr);
+            SetTimer(hwnd_,7,12,nullptr);
             PfLog(L"select idx=%d miss %ls", index, path.c_str());
         }
         StartLoadingAnimation();
@@ -1914,11 +1914,11 @@ void App::FireDebouncedDecode() {
         return;
     }
     pendingPath_ = path;
-    // 连击停止：取消在途预取，把 GPU 立刻让给主图（预取结果多已偏离当前位置）。
-    ResetPrefetch();
+    if(prefetchPending_.count(key))return;
+    if(!PrefetchPendingInWindow())ResetPrefetch();
     ++decodeGen_;
     decodeWorker_.Request(path, opts, decodeGen_.load(), false);
-    SetTimer(hwnd_,7,25,nullptr);
+    SetTimer(hwnd_,7,12,nullptr);
     PfLog(L"debounce fire %ls", path.c_str());
 }
 
@@ -1949,7 +1949,7 @@ void App::ReloadCurrent() {
     pendingPath_ = path;
     ++decodeGen_;
     decodeWorker_.Request(path, opts, decodeGen_.load(), false);
-    SetTimer(hwnd_,7,25,nullptr);
+    SetTimer(hwnd_,7,12,nullptr);
     StartLoadingAnimation();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -2051,6 +2051,18 @@ void App::SchedulePrefetch() {
                  cache_.Bytes() + (size_t)(300u << 20) >= cache_.Limit();
     int ahead = tight ? std::min(1, cfg_.prefetchAhead) : cfg_.prefetchAhead;
     int behind = tight ? 0 : cfg_.prefetchBehind;
+    if(opts.interop && image_ && (image_->cuda||image_->directCompute)){
+        size_t frame=size_t(image_->w)*image_->h*4;
+        size_t budget=image_->cuda?std::min<size_t>(1536ull<<20,(GetCudaInfo().vramMB<<20)/5):ComputeShareLimit();
+        if(frame && cache_.Bytes()+2*frame>budget){
+            std::vector<std::wstring> keep;
+            for(int n=-behind;n<=ahead;n++){
+                int i=current_+n*(navDir_>=0?1:-1);
+                if(i>=0&&i<int(files_.size()))keep.push_back(CacheKeyFor(files_[i].path,opts));
+            }
+            cache_.ReserveShared(budget,frame,keep);
+        }
+    }
     // 三条预取线程同时跑：一条 CPU 解包时可让 GPU 处理另一条，减少空转。
     // 优先按当前翻页方向铺开，再补反方向与近邻。
     int dir = navDir_ >= 0 ? 1 : -1;
