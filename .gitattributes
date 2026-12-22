@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+*.ico binary
+*.png binary
+third_party/** linguist-vendored
+src/*_shaders.h linguist-generated
+src/cuda_ptx.h linguist-generated

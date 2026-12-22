@@ -1,0 +1,56 @@
+# 在 Windows x64 上构建
+
+实测环境为 w64devkit 2.0.0、GCC 14.2.0。解压 [w64devkit](https://github.com/skeeto/w64devkit/releases)，将它的 bin 目录加入当前 PowerShell 的 PATH，在仓库根目录运行以下命令。
+
+```powershell
+$env:JOBS = '10'
+sh build.sh
+.\build\RawLens.exe
+```
+
+JOBS 控制 LibRaw 编译并发数，内存不足时可调小。脚本先从 third_party 编译 LibRaw 与 zlib，再链接 Windows 桌面程序。默认构建使用仓库中的 GPU 内核头文件，无需本机安装 CUDA SDK。切换编译器后建议在全新的源码目录重建。
+
+## 修改 GPU 内核后
+
+修改 HLSL 后，从根目录执行以下命令更新着色器头文件，然后重新运行主构建。
+
+```powershell
+g++ tools/compile_dx.cpp -ld3dcompiler -o build/compile_dx.exe
+.\build\compile_dx.exe
+g++ tools/compile_crx.cpp -ld3dcompiler -o build/compile_crx.exe
+.\build\compile_crx.exe
+```
+
+修改 [CUDA 内核](../build/cuda/kernels/cuda_decode.cu) 后需要 Python 3 和支持 sm_86、sm_120 的 NVIDIA 工具链。将 NVRTC 及配套 DLL 放在 build/cuda/toolchain/nvrtc，将 ptxas.exe 放在 build/cuda/toolchain/bin，再执行以下命令。
+
+```powershell
+gcc build/cuda/nvrtc/mknvrtc.c -o build/cuda/nvrtc/mknvrtc.exe
+python build/cuda/rebuild.py
+sh build.sh
+```
+
+## 复测解码
+
+先完成主构建。将 6 张不同的、支持 CRX 显存直连的 CR3 副本放入本地 samples 目录。建议在新的 PowerShell 窗口运行，环境变量仅用于本轮测试。
+
+```powershell
+.\bench.ps1
+$photos = (Get-ChildItem .\samples\*.CR3 | Sort-Object Name).FullName
+.\build\unpack_audit.exe @photos
+foreach ($mode in 'auto','directcompute') {
+    $env:RAWLENS_GPU = $mode
+    $env:RAWLENS_CRX = 'cpu'
+    .\build\parity.exe @photos
+    if ($LASTEXITCODE) { throw "Parity failed ($mode)" }
+    foreach ($crx in 'cpu','gpu') {
+        $env:RAWLENS_CRX = $crx
+        .\build\pipeline_test.exe @photos
+        if ($LASTEXITCODE) { throw "Pipeline failed ($mode, $crx)" }
+        Copy-Item build/pipeline.log "build/$mode-$crx.txt"
+    }
+}
+```
+
+[流水线测试](../tools/pipeline_test.cpp) 使用隐藏窗口和共享设备，先预热第一张，再按 1、3、3、1 个工作线程各解码整组，每个工作线程设置 4 个 OpenMP 线程。每种并发度取两轮总耗时的算术平均，吞吐量等于张数除以平均秒数。总时间使用 GetTickCount64，短测试存在计时粒度和缓存误差。gpu 和 shared 分别统计 GPU 输出和共享纹理的张数，resident 统计 Bayer 数据驻留显存的张数。
+
+[一致性测试](../tools/parity.cpp) 单独走可读回的 BGRA 输出，比较同一后端两种 CRX 路径的像素字节及场景增益。自动模式实际选择的后端以 cuda 和 dx 字段为准。[样本摘要](bench/frames.txt) 包含尺寸、ISO、解包状态与像素校验值。原片未公开，换用自己的照片可复测方法，耗时会有差异。
