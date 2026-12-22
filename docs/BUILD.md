@@ -54,3 +54,12 @@ foreach ($mode in 'auto','directcompute') {
 [流水线测试](../tools/pipeline_test.cpp) 使用隐藏窗口和共享设备，先预热第一张，再按 1、3、3、1 个工作线程各解码整组，每个工作线程设置 4 个 OpenMP 线程。每种并发度取两轮总耗时的算术平均，吞吐量等于张数除以平均秒数。总时间使用 GetTickCount64，短测试存在计时粒度和缓存误差。gpu 和 shared 分别统计 GPU 输出和共享纹理的张数，resident 统计 Bayer 数据驻留显存的张数。
 
 [一致性测试](../tools/parity.cpp) 单独走可读回的 BGRA 输出，比较同一后端两种 CRX 路径的像素字节及场景增益。自动模式实际选择的后端以 cuda 和 dx 字段为准。[样本摘要](bench/frames.txt) 包含尺寸、ISO、解包状态与像素校验值。原片未公开，换用自己的照片可复测方法，耗时会有差异。
+
+## 2.1 合成测试
+
+完成主构建与 bench.ps1 后，在新建的 build/chart-test 文件夹运行以下命令。Python 3 只需标准库。脚本会在当前目录写入测试 DNG 和像素数据，请使用空目录。测试四个模式需要支持 CUDA 和 DirectCompute 的设备。
+
+```powershell
+g++ -O3 ../../tools/score.cpp -o score.exe
+python ../../tools/sweep.py
+```

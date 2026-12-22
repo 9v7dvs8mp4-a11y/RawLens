@@ -3,12 +3,8 @@
 
 struct Config {
     int cacheMB = 0;           // 0 = 按物理内存自动（约 20%，2–8 GB）
-    int demosaicQuality = 11;  // 0=bilinear, 2=PPG, 3=AHD, 4=DCB, 11=DHT（默认）, 12=AAHD
+    int demosaicQuality = 11;  // 0=bilinear, 2=PPG, 3=AHD, 4=DCB, 11=DHT（默认）, 12=AAHD, 13=RCD, 14=AMaZE
     bool demosaic = true;
-    bool noiseReduction = false;
-    int nrThreshold = 100;
-    bool sharpen = true;       // 解码后捕获锐化（非降噪）
-    int sharpenAmount = 60;    // 0-150，100 为基准
     int colorMode = 0;         // 0=built-in camera matrix, 1=embedded profile (if any)
     int tone = 1;              // 0=RawLens 场景曲线, 1=AgX（默认）
     bool cuda = true;          // Legacy INI key controls CUDA and DirectCompute

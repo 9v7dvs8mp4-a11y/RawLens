@@ -77,7 +77,7 @@ struct Params{
     UINT w,h,flip,tone;
     UINT black[4];
     float wb[4],rows[3][4];
-    UINT nh,ns,sharp,xt,phases[36];
+    UINT nh,ns,pad2,xt,phases[36];
     float white,clipValue;UINT fixedWhite;float floorG;UINT crop[4];
 };
 static_assert(sizeof(Params)==288);
@@ -90,11 +90,9 @@ bool prepare(LibRaw& raw,const DecodeOptions&opt,Params&p){
        d.rawdata.ioparams.fuji_width || s.pixel_aspect!=1. || s.raw_pitch<2u*s.raw_width ||
        (s.raw_pitch&1) || s.width<32 || s.height<32 || s.width>16384 || s.height>16384 ||
        s.left_margin+s.width>s.raw_width || s.top_margin+s.height>s.raw_height ||
-       d.params.bad_pixels||d.params.dark_frame||opt.noiseReduction||!opt.demosaic)return false;
+       d.params.bad_pixels||d.params.dark_frame||!opt.demosaic)return false;
     p.w=s.width;p.h=s.height;p.flip=s.flip&7;p.tone=opt.tone;
-    p.sharp=opt.sharpen?ClampI(opt.sharpenAmount,0,150):0;
     float iso=d.other.iso_speed;
-    p.sharp|=UINT(SharpenThreshold(iso))<<8;
     p.floorG=iso>=400.f?std::min(1050.f,5.f*std::sqrt(iso))/65535.f:0.f;
     p.xt=i.filters==9;
     if(p.xt&&!opt.xtrans)return false;
@@ -330,7 +328,7 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
     if(p.tone){
         std::vector<float> lut;
         BuildAgxYLut(img.sceneGain,lut);
-        if(!f.table(curve,lut.data(),65536,DXGI_FORMAT_R32_FLOAT,4)||
+        if(!f.table(curve,lut.data(),69632,DXGI_FORMAT_R32_FLOAT,4)||
            !f.table(encoding,GetAgxOetf().data(),65536,DXGI_FORMAT_R16_UINT,2))return false;
     }else{
         std::vector<uint16_t> lut;BuildDisplayLut(lut);
@@ -356,4 +354,3 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
     out=std::move(image);
     return true;
 } catch(...){return false;}
-

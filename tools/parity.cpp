@@ -6,7 +6,7 @@ int wmain(int argc,wchar_t**argv){
  omp_set_num_threads(4);
  for(int i=1;i<argc;i++){
     std::wstring err;
-    DecodeOptions o;
+    DecodeOptions o; if(auto q=getenv("RAWLENS_TEST_QUALITY"))o.quality=atoi(q);
     std::shared_ptr<ImageData> a,b;
     if(!DecodeFullRaw(argv[i],o,nullptr,0,a,err))return 1;
     o.crxGpu=true;

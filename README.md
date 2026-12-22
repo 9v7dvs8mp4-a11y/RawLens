@@ -1,11 +1,13 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.0.5</h1>
+<h1 align="center">RawLens 2.1.0</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-在一台 RTX 5070 Laptop 笔记本上，**6 张约 4512 万像素的佳能 CR3，三路并发平均 578 毫秒完成整组解码，约 10.38 张/秒**。这是预热后生成共享纹理的批处理吞吐量。首次打开文件夹、屏幕呈现和按键响应时间另计。
+**[2.1 变更、画质测试与观鸟实测](docs/2.1.md)**　原始样片仅保存在本地。
+
+历史基线 2.0.5 在一台 RTX 5070 Laptop 笔记本上，**6 张约 4512 万像素的佳能 CR3，三路并发平均 578 毫秒完成整组解码，约 10.38 张/秒**。这是预热后生成共享纹理的批处理吞吐量。首次打开文件夹、屏幕呈现和按键响应时间另计。
 
 ## 从整组连拍找到一张好照片
 
@@ -26,7 +28,7 @@
 - **给不同显卡提供入口。** [CUDA](src/cuda_decode.cpp) 和 [DirectCompute](src/dx_decode.cpp) 提供两条 GPU 路径，后者可用于支持相应 Direct3D 11 功能的 AMD、Intel 和 NVIDIA 设备。另有 CPU 回退。CR3 显存直连（U）与 X-Trans GPU 去马赛克（X）为实验功能。
 - **保留选片时的颜色判断依据。** 可切换 AgX 与 RawLens 曲线，选择相机矩阵，优先读取本机 [Adobe Standard DCP](src/dcp.h)（P），或开启显示器 ICC（I）。实际效果取决于相机、配置文件与显示设备。
 
-## 在同一台机器上对比四种路径
+## 2.0.5 历史测试 · 在同一台机器上对比四种路径
 
 Windows x64 · Ryzen 9 8945HX · GeForce RTX 5070 Laptop GPU · 驱动 621.01 · Canon EOS R5 Mark II · 6 张不同的 CR3 · ISO 100–1000。每张输出 180,489,344 字节。每种并发度测两轮，表中为整组平均耗时。
 
@@ -43,7 +45,7 @@ Windows x64 · Ryzen 9 8945HX · GeForce RTX 5070 Laptop GPU · 驱动 621.01 ·
 
 ## 获取源码与运行
 
-下载 [v2.0.5 源码 ZIP](https://github.com/9v7dvs8mp4-a11y/RawLens/archive/refs/tags/v2.0.5.zip) 或用 Git 克隆仓库。安装 w64devkit 并将 bin 加入 PATH 后，在项目根目录运行以下命令。
+解压此版本的源码包。安装 w64devkit 并将 bin 加入 PATH 后，在项目根目录运行以下命令。
 
 ```powershell
 sh build.sh

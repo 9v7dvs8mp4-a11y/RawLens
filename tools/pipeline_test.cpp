@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t**argv){
     FILE* log=_wfopen(L"build/pipeline.log",L"wb");
     if(!log)return 3;
     DecodeOptions opt;
-    opt.interop=ren.Device();
+    opt.interop=ren.Device(); if(auto q=getenv("RAWLENS_TEST_QUALITY"))opt.quality=atoi(q);
     std::shared_ptr<ImageData> warm;
     std::wstring err;
     if(!DecodeFullRaw(argv[1],opt,nullptr,0,warm,err))return 4;
@@ -31,7 +31,7 @@ int wmain(int argc,wchar_t**argv){
                 std::shared_ptr<ImageData> image;
                 std::wstring error;
                 if(!DecodeFullRaw(argv[1+i],opt,nullptr,0,image,error))continue;
-                if(image->cuda||image->directCompute)++ok;
+                if(image->cuda||image->directCompute){if(opt.quality==image->quality||image->quality==91)++ok;}
                 if(image->texture)++textures;
                 if(image->residentBayer)++wavelet;
                 unpack[i]=image->unpackMs;

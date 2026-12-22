@@ -5,7 +5,7 @@ cbuffer Frame : register(b0) {
     uint4 black;
     float4 wb;
     float4 r0,r1,r2;
-    uint nh,ns,sharp,xt;
+    uint nh,ns,pad2,xt;
     uint4 phases[9];
     float white,clipValue; uint fixedWhite;float floorG;
     uint2 cropOrigin;uint2 reserved;
@@ -119,7 +119,7 @@ float3 dcp(float3 c){
     uint i=(uint)x%nh,j=min((uint)y,ns-2);
     float3 adj=lerp(mapRow(3*(i*ns+j),y-j),mapRow(3*(((i+1)%nh)*ns+j),y-j),frac(x));
     a=rgb(float3(frac(a.x+adj.x/360),saturate(a.y*adj.y),max(0,a.z*adj.z)));
-    return saturate(mul(float3x3(1.20065165,-.05751195,-.14313612,-.06991487,1.08060077,-.01068829,.00554397,-.04076575,1.03522291),a));
+    return mul(float3x3(1.20065165,-.05751195,-.14313612,-.06991487,1.08060077,-.01068829,.00554397,-.04076575,1.03522291),a);
 }
 [numthreads(16,16,1)]
 void Develop(uint3 id:SV_DispatchThreadID){
@@ -148,17 +148,22 @@ void Develop(uint3 id:SV_DispatchThreadID){
         float3 d=c-avg,dc=cc-dot(cc,1./3.);
         c=avg+d*sqrt(dot(dc,dc)/max(1e-12,dot(d,d)));
     }
-    c=saturate(float3(dot(c,r0.xyz),dot(c,r1.xyz),dot(c,r2.xyz)));
+    c=float3(dot(c,r0.xyz),dot(c,r1.xyz),dot(c,r2.xyz));
     if(nh>0)c=dcp(c);
     target[p]=float4(c,1);
     if(tone && ((id.x|id.y)&3)==0){
-        uint3 t=(uint3)round(c*65535);
-        InterlockedAdd(hist[(t.x*17216u+t.y*44433u+t.z*3887u)>>24],1);
+
+        InterlockedAdd(hist[(uint)round(saturate(dot(c,float3(.2627,.678,.0593)))*65535)>>8],1);
     }
 }
 float3 agx(float3 c){
     float3 a=mul(float3x3(.85662715,.09512124,.04825161,.13731897,.76124199,.10143904,.11189821,.07679942,.81130237),c);
-    uint3 i=(uint3)round(saturate(a)*65535);
+    float mn=min(a.x,min(a.y,a.z));
+    if(mn<0){
+        float l=max(0,dot(c,float3(.2627,.678,.0593)));
+        a=l+(a-l)*(l/(l-mn));
+    }
+    uint3 i=(uint3)round(saturate(a)*65535+clamp(a-1,0,4)*1024);
     float3 formed=hsv(float3(curve[i.x],curve[i.y],curve[i.z]));
     formed.x=hsv(a).x;
     formed.y+=1.55*formed.z*(1-formed.z)*formed.y*(1-formed.y);
@@ -189,10 +194,6 @@ void Display(uint3 id:SV_DispatchThreadID){
     float3 noise=(float3(a&31)-float3((a>>5)&31))/64.;
     target[id.xy]=float4(floor(e/64.+noise)/255.,1);
 }
-int luma(int2 p){
-    int3 c=(int3)round(plane[p].rgb*255);
-    return (77*c.r+150*c.g+29*c.b)>>8;
-}
 [numthreads(16,16,1)]
 void Finish(uint3 id:SV_DispatchThreadID,uint tid:SV_GroupIndex){
     [unroll]for(uint j=tid;j<1024;j+=256)localHist[j]=0;
@@ -200,14 +201,6 @@ void Finish(uint3 id:SV_DispatchThreadID,uint tid:SV_GroupIndex){
     int2 p=id.xy,size=(flip&4)?int2(h,w):int2(w,h);
     if(all(p<size)){
         int3 c=(int3)round(plane[p].rgb*255);
-        int amt=sharp&255,th=sharp>>8;
-        if(amt && all(p>0) && all(p<size-1)){
-            int2 x=int2(1,0),y=int2(0,1);
-            int hp=4*luma(p)-luma(p-x)-luma(p+x)-luma(p-y)-luma(p+y);
-            th=max(3,th-abs(luma(p-x)-luma(p+x))-abs(luma(p-y)-luma(p+y)));
-            hp=hp>th?hp-th:hp< -th?hp+th:0;
-            c=clamp(c+(hp*amt+(hp>0?200:-200))/400,0,255);
-        }
         target[p]=float4(c/255.,1);
         InterlockedAdd(localHist[c.r],1);
         InterlockedAdd(localHist[256+c.g],1);

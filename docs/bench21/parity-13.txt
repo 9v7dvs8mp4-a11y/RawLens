@@ -1,0 +1,6 @@
+frame=1 cuda=1 dx=0 resident=1 bytes=180489344 differences=0 gain=1.901367/1.901367 ms=554.8/197.9
+frame=2 cuda=1 dx=0 resident=1 bytes=180489344 differences=0 gain=2.083008/2.083008 ms=180.8/171.8
+frame=3 cuda=1 dx=0 resident=1 bytes=180489344 differences=0 gain=1.765625/1.765625 ms=210.3/200.1
+frame=4 cuda=1 dx=0 resident=1 bytes=180489344 differences=0 gain=2.324219/2.324219 ms=209.6/206.4
+frame=5 cuda=1 dx=0 resident=1 bytes=180489344 differences=0 gain=1.000000/1.000000 ms=181.7/180.6
+frame=6 cuda=1 dx=0 resident=1 bytes=178989732 differences=0 gain=6.351562/6.351562 ms=169.1/182.8

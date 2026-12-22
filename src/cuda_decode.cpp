@@ -126,21 +126,16 @@ std::wstring g_modKind;
 
 struct Kernels {
     CUfunction dcp=nullptr,xtGreen=nullptr, xtRgb=nullptr, rgba=nullptr;
-    CUfunction sampleCfa=nullptr;
     CUfunction sub = nullptr;
     CUfunction scale = nullptr;
-    CUfunction cfa = nullptr;
     CUfunction green = nullptr;
     CUfunction rgbLab = nullptr;
     CUfunction homo = nullptr;
     CUfunction border = nullptr;
     CUfunction finish = nullptr;
-    CUfunction tone = nullptr;
     CUfunction display = nullptr;
     CUfunction cfaStats = nullptr;
     CUfunction dhtInit = nullptr;
-    CUfunction dhtHots = nullptr;
-    CUfunction dhtHotsApply = nullptr;
     CUfunction dhtHvDirs = nullptr;
     CUfunction dhtRefineHv = nullptr;
     CUfunction dhtRefineIhv = nullptr;
@@ -153,22 +148,9 @@ struct Kernels {
     CUfunction rcdLpf = nullptr;
     CUfunction rcdDir = nullptr;
     CUfunction rcdGreen = nullptr;
-    CUfunction rcdDebiasH = nullptr;
-    CUfunction rcdDebiasV = nullptr;
-    CUfunction rcdRbPrepare = nullptr;
-    CUfunction rcdRbStats = nullptr;
-    CUfunction rcdRbCoef = nullptr;
-    CUfunction rcdRbAverage = nullptr;
-    CUfunction rcdRbTentative = nullptr;
-    CUfunction rcdRbResidual = nullptr;
-    CUfunction rcdRbSmooth = nullptr;
-    CUfunction rcdRbOut = nullptr;
-    CUfunction chromaDown = nullptr;
-    CUfunction chromaH = nullptr;
-    CUfunction chromaV = nullptr;
-    CUfunction chromaUp = nullptr;
+    CUfunction pq=nullptr, diag=nullptr, cross=nullptr;
+    CUfunction amazeDiff=nullptr,amazeSelect=nullptr,amazeNyquist=nullptr,amazeGreen=nullptr,amazeRB=nullptr;
 
-    CUfunction sharpen = nullptr;
     CUfunction hist = nullptr;
     CUfunction sceneHist = nullptr;
 };
@@ -230,21 +212,16 @@ bool EnsureEngine(std::wstring &err) {
         CUfunction *fn;
     } fns[] = {
         {"k_dcp",&g_k.dcp},{"k_xt_green",&g_k.xtGreen},{"k_xt_rgb",&g_k.xtRgb},{"k_rgba",&g_k.rgba},
-        {"k_sample_cfa",&g_k.sampleCfa},
         {"k_sub", &g_k.sub},
         {"k_scale", &g_k.scale},
-        {"k_cfa", &g_k.cfa},
         {"k_green", &g_k.green},
         {"k_rgb_lab", &g_k.rgbLab},
         {"k_homo", &g_k.homo},
         {"k_border", &g_k.border},
         {"k_finish", &g_k.finish},
-        {"k_tone", &g_k.tone},
         {"k_display", &g_k.display},
         {"k_cfa_stats", &g_k.cfaStats},
         {"k_dht_init", &g_k.dhtInit},
-        {"k_dht_hots", &g_k.dhtHots},
-        {"k_dht_hots_apply", &g_k.dhtHotsApply},
         {"k_dht_hv_dirs", &g_k.dhtHvDirs},
         {"k_dht_refine_hv", &g_k.dhtRefineHv},
         {"k_dht_refine_ihv", &g_k.dhtRefineIhv},
@@ -257,22 +234,10 @@ bool EnsureEngine(std::wstring &err) {
         {"k_rcd_lpf", &g_k.rcdLpf},
         {"k_rcd_dir", &g_k.rcdDir},
         {"k_rcd_green", &g_k.rcdGreen},
-        {"k_rcd_debias_h", &g_k.rcdDebiasH},
-        {"k_rcd_debias_v", &g_k.rcdDebiasV},
-        {"k_rcd_rb_prepare", &g_k.rcdRbPrepare},
-        {"k_rcd_rb_stats", &g_k.rcdRbStats},
-        {"k_rcd_rb_coef", &g_k.rcdRbCoef},
-        {"k_rcd_rb_average", &g_k.rcdRbAverage},
-        {"k_rcd_rb_tentative", &g_k.rcdRbTentative},
-        {"k_rcd_rb_residual", &g_k.rcdRbResidual},
-        {"k_rcd_rb_smooth", &g_k.rcdRbSmooth},
-        {"k_rcd_rb_out", &g_k.rcdRbOut},
-        {"k_chroma_down", &g_k.chromaDown},
-        {"k_chroma_h", &g_k.chromaH},
-        {"k_chroma_v", &g_k.chromaV},
-        {"k_chroma_up", &g_k.chromaUp},
+        {"k_pq",&g_k.pq},{"k_diag",&g_k.diag},{"k_cross",&g_k.cross},
+        {"k_amaze_diff",&g_k.amazeDiff},{"k_amaze_select",&g_k.amazeSelect},
+        {"k_amaze_nyquist",&g_k.amazeNyquist},{"k_amaze_green",&g_k.amazeGreen},{"k_amaze_rb",&g_k.amazeRB},
 
-        {"k_sharpen", &g_k.sharpen},
         {"k_hist", &g_k.hist},
         {"k_scene_hist", &g_k.sceneHist},
     };
@@ -501,10 +466,9 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     const auto &I = raw.imgdata.idata;
     const auto &P = raw.imgdata.params;
 
-    // 只接管：Bayer、三色、AHD/DHT/RCD、无降噪、无裁剪/坏点/暗场、无 Fuji 旋转。
+    // 只接管：Bayer、三色、AHD/DHT/RCD/AMaZE、无降噪、无裁剪/坏点/暗场、无 Fuji 旋转。
     if (!opt.demosaic ||
-        (opt.quality != 3 && opt.quality != 11 && opt.quality != 13) ||
-        opt.noiseReduction) {
+        (opt.quality != 3 && opt.quality != 11 && opt.quality != 13 && opt.quality!=14)) {
         err = L"当前解码选项由 CPU 处理";
         return false;
     }
@@ -521,7 +485,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         if(counts[0]!=8||counts[1]!=20||counts[2]!=8)return false;
     }
     bool useDht = !xt && opt.quality == 11;
-    bool useRcd = !xt && opt.quality == 13;
+    bool amaze=!xt && opt.quality==14; bool useRcd = !xt && (opt.quality == 13 || amaze);
     bool usePlanes = useDht || useRcd;
     if (!xt) {
         // pre_interpolate 会把 G2 并入 G1，RCD/DHT 支持的是合并后的 2x2 模式。
@@ -696,17 +660,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t N = (size_t)W * H;
     size_t outBytes = (size_t)ow * oh * 4;
 
-    // 高 ISO 色度净化参数，与 CPU CleanChromaHalf 保持一致。
     const float iso = raw.imgdata.other.iso_speed;
-    const bool chromaStrong = iso > 3200.0f;
-    const bool doChroma = iso >= 800.0f && W >= 16 && H >= 16;
-    int chromaR = chromaStrong ? 6 : 4;
-    float chromaSs = chromaStrong ? 3.2f : 2.4f;
-    float chromaSy = chromaStrong ? 8.0f : 6.0f;
-    float chromaSc = chromaStrong ? 14.0f : 10.0f;
-    float chromaInv2y = 1.0f / (2.0f * chromaSy * chromaSy);
-    float chromaInv2c = 1.0f / (2.0f * chromaSc * chromaSc);
-    int HW = (W + 1) / 2, HH = (H + 1) / 2;
 
     // ---- 显存布局 ----
     size_t off = 0;
@@ -719,16 +673,12 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t mapBytes=correction?correction->table.size()*sizeof(float):0;
     size_t oDcp=take(mapBytes);
     size_t oBayer = take(N * 2);
-    // CFA 结构降噪的源缓冲：内核从源读、写到 bayer，避免原地滤波时同色
-    // 邻点被并发改写。只在可能启用滤波的高 ISO 下预留。
-    const bool cfaCapable = !xt && iso >= 400.0f;
-    size_t oCfaSrc = cfaCapable ? take(N * 2) : 0;
     size_t oOut = take(outBytes);
     size_t oShare = opt.interop ? take(outBytes) : 0;
     size_t oLut = take(65536 * 2);
     size_t oAgxY = 0, oAgxO = 0, oSceneHist = 0;
     if (opt.tone == 1) {
-        oAgxY = take(65536 * 4);   // float yLut（按场景增益构建）
+        oAgxY = take(69632 * 4);   // float yLut（按场景增益构建）
         oAgxO = take(65536 * 2);   // uint16 oetf
         oSceneHist = take(256 * 4); // 场景线性亮度直方图
     }
@@ -744,45 +694,29 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t oLV0 = 0, oLV1 = 0, oLV2 = 0;
     size_t oCbrt = 0;
     size_t oDR = 0, oDG = 0, oDB = 0;
-    size_t oNdir = 0, oNdir2 = 0, oHot = 0, oStats = 0;
+    size_t oNdir = 0, oNdir2 = 0, oStats = 0;
     size_t oLpf = 0, oDir = 0;
-    size_t oRbScr = 0;
-    int rbCore = 0, rbSH = 0;
     if(xt){
         oDG=take(N*2);
-        oLH0=take(N*2); oLH1=take(N*2); oLH2=take(N*2);
+        oLH0=take(N*4); oLH1=take(N*4); oLH2=take(N*4);
     } else if (usePlanes) {
         size_t NP = (size_t)PW * PH;
         oDR = take(NP * 4);
         oDG = take(NP * 4);
         oDB = take(NP * 4);
-        oNdir = take(NP);
-        if (useDht) oNdir2 = take(NP);
-        oHot = take(N * 4);
-        oLH0 = take(N * 2);
-        oLH1 = take(N * 2);
-        oLH2 = take(N * 2);
-        if (useDht) oStats = take(8 * 4);
-        if (useRcd) {
-            // 低通 + 去棋盘（水平结果、电平）共用同一块浮点缓冲。
-            oLpf = take(NP * 8);
-            oDir = take(NP * 4);
-            // R/B 条带 scratch：10 个 vec4 平面。预算取显存的 1/8，
-            // 上限 768MB、下限 256MB，按行宽带宽计算条带高度。
-            size_t rowBytes = (size_t)10 * 16 * W;
-            unsigned long long vram = g_info.vramMB;
-            size_t budget = (size_t)std::min<unsigned long long>(
-                768ull << 20,
-                std::max<unsigned long long>(256ull << 20, (vram << 20) / 8));
-            int maxSH = (int)(budget / rowBytes);
-            int core = maxSH - 80;
-            if (core < 64) core = 64;
-            if (core > 1024) core = 1024;
-            if (core > H) core = H;
-            rbCore = core;
-            rbSH = std::min(H, core + 80);
-            oRbScr = take((size_t)10 * rbSH * W * 16);
+        // Once interpolation completes these workspaces are dead. Reuse
+        // storage for scene RGB, with independent alignment for both layouts.
+        size_t reuse=off;
+        if(useDht){
+            oNdir=take(NP);oNdir2=take(NP);oStats=take(8*4);
+        }else{
+            oLpf=take(NP*(amaze?16:4));
+            oDir=take(NP*(amaze?8:4));
         }
+        size_t scratchEnd=off;
+        off=reuse;
+        oLH0=take(N*4);oLH1=take(N*4);oLH2=take(N*4);
+        off=std::max(off,scratchEnd);
     } else {
         oGH = take(N * 2);
         oGV = take(N * 2);
@@ -792,24 +726,13 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         oVR = take(N * 2);
         oVG = take(N * 2);
         oVB = take(N * 2);
-        oLH0 = take(N * 2);
-        oLH1 = take(N * 2);
-        oLH2 = take(N * 2);
+        oLH0 = take(N * 4);
+        oLH1 = take(N * 4);
+        oLH2 = take(N * 4);
         oLV0 = take(N * 2);
         oLV1 = take(N * 2);
         oLV2 = take(N * 2);
         oCbrt = take(65536 * 4);
-    }
-    // 色度净化临时平面：半分辨率的 Y / Cb / Cr 及水平结果
-    size_t oChromaY = 0, oChromaCb = 0, oChromaCr = 0;
-    size_t oChromaTb = 0, oChromaTr = 0;
-    if (doChroma) {
-        size_t HN = (size_t)HW * HH;
-        oChromaY = take(HN * 2);
-        oChromaCb = take(HN * 2);
-        oChromaCr = take(HN * 2);
-        oChromaTb = take(HN * 2);
-        oChromaTr = take(HN * 2);
     }
     size_t total = off;
     {
@@ -821,7 +744,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     }
     CUdeviceptr base = g_arena.base;
     CUdeviceptr pBayer = base + oBayer, pOut = base + oOut;
-    CUdeviceptr pCfaSrc = cfaCapable ? base + oCfaSrc : 0;
     CUdeviceptr pLut = base + oLut;
     CUdeviceptr pAgxY = opt.tone == 1 ? base + oAgxY : 0;
     CUdeviceptr pAgxO = opt.tone == 1 ? base + oAgxO : 0;
@@ -832,30 +754,19 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     CUdeviceptr pVR = 0, pVG = 0, pVB = 0, pLV0 = 0, pLV1 = 0, pLV2 = 0;
     CUdeviceptr pCbrt = 0, pHomo = 0;
     CUdeviceptr pDR = 0, pDG = 0, pDB = 0, pNdir = 0, pNdir2 = 0;
-    CUdeviceptr pHot = 0, pStats = 0;
-    CUdeviceptr pLpf = 0, pDir = 0, pRbScr = 0;
-    CUdeviceptr pChromaY = 0, pChromaCb = 0, pChromaCr = 0;
-    CUdeviceptr pChromaTb = 0, pChromaTr = 0;
-    if (doChroma) {
-        pChromaY = base + oChromaY;
-        pChromaCb = base + oChromaCb;
-        pChromaCr = base + oChromaCr;
-        pChromaTb = base + oChromaTb;
-        pChromaTr = base + oChromaTr;
-    }
+    CUdeviceptr pStats = 0;
+    CUdeviceptr pLpf = 0, pDir = 0;
     if(xt) pDG=base+oDG;
     else if (usePlanes) {
         pDR = base + oDR;
         pDG = base + oDG;
         pDB = base + oDB;
-        pNdir = base + oNdir;
+        if(useDht)pNdir = base + oNdir;
         if (useDht) pNdir2 = base + oNdir2;
-        pHot = base + oHot;
         if (useDht) pStats = base + oStats;
         if (useRcd) {
             pLpf = base + oLpf;
             pDir = base + oDir;
-            pRbScr = base + oRbScr;
         }
     } else {
         pGH = base + oGH;
@@ -906,16 +817,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     } profDump{&profRows};
     if (!gpuProf) profDump.rows = nullptr;
 
-    // Match the CPU sampling grid before black subtraction.
-    uint32_t sensorHist[1024]={};
     if(CrxSensor()){
         if(!ImportCrx(CrxSensor(),pBayer,left,top,W,H))return false;
-        if(cfaCapable){
-            if(a.cuMemsetD32(pGHist,0,1024))return false;
-            void* args[]={&pBayer,&W,&H,(void*)&filters,&pGHist};
-            if(launch2d(g_k.sampleCfa,args,(W+7)/8,(H+10)/11)||
-               a.cuMemcpyDtoH(sensorHist,pGHist,sizeof sensorHist))return false;
-        }
     }else{
         CudaMemcpy2D m{};
         m.srcMemoryType = kMemHost;
@@ -979,72 +882,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         }
     }
 
-    // ---- CFA 噪声估计（按通道） ----
-    // 取 G 位点同色（横向 +2）邻点差的中位偏下分位：|N(0,σd)| 的 25% 分位是
-    // 0.3186σd，σd=√2σ，所以 σ≈p25/0.4506。用 p25 而不是中位数，画面里
-    // 真实纹理越多估计越保守，滤波也就越轻。R/B 的 sigma 按白平衡增益
-    // sm[c]/sm[1] 缩放（放大倍数越高的通道噪声越大），比值限制在 0.5~2.5。
-    float cfaSigR = 0.0f, cfaSigG = 0.0f, cfaSigB = 0.0f;
-    {
-        const unsigned short *buf = raw.imgdata.rawdata.raw_image;
-        uint32_t hist[1024] = {0};
-        int ns = 0;
-        if(CrxSensor()){
-            memcpy(hist,sensorHist,sizeof hist);
-            for(auto n:hist)ns+=n;
-        }else if (buf && cfaCapable) {
-            for (int y = 1; y < H - 2; y += 11) {
-                const unsigned short *row =
-                    buf + (size_t)(y + top) * pitch2 + left;
-                int take = 0;
-                for (int x = 2; x < W - 3; x += 2) {
-                    int c0 = FcOf(filters, y, x);
-                    if (c0 != 1 && c0 != 3) continue;
-                    int c1 = FcOf(filters, y, x + 2);
-                    if (c1 != 1 && c1 != 3) continue;
-                    if ((take++ & 3) != 0) continue;
-                    int d = (int)row[x + 2] - (int)row[x];
-                    if (d < 0) d = -d;
-                    if (d > 1023) d = 1023;
-                    ++hist[d];
-                    ++ns;
-                }
-            }
-        }
-        if (ns > 4096) {
-            uint32_t target = (uint32_t)(ns / 4), acc = 0;
-            int d25 = 0;
-            for (int i = 0; i < 1024; ++i) {
-                acc += hist[i];
-                if (acc >= target) {
-                    d25 = i;
-                    break;
-                }
-            }
-            float sig16 = ((float)d25 / 0.4506f) * sm[1];
-            if (sig16 >= 8.0f && sig16 <= 700.0f) {
-                cfaSigG = sig16;
-                float rR = sm[0] / sm[1], rB = sm[2] / sm[1];
-                rR = rR < 0.5f ? 0.5f : (rR > 2.5f ? 2.5f : rR);
-                rB = rB < 0.5f ? 0.5f : (rB > 2.5f ? 2.5f : rB);
-                cfaSigR = sig16 * rR;
-                cfaSigB = sig16 * rB;
-            }
-        }
-        if (gpuProf && cfaSigG > 0.0f)
-            std::fprintf(stderr, "  cfa noise sigma R=%.1f G=%.1f B=%.1f dn16\n",
-                         cfaSigR, cfaSigG, cfaSigB);
-    }
-    float cfaAlpha = 0.80f;
-    if (const char *e = std::getenv("RAWLENS_CFAG_ALPHA")) {
-        float v = (float)std::atof(e);
-        if (v >= 0.0f && v <= 1.0f) cfaAlpha = v;
-    }
-    if (const char *e = std::getenv("RAWLENS_CFA_ALPHA")) {
-        float v = (float)std::atof(e);
-        if (v >= 0.0f && v <= 1.0f) cfaAlpha = v;
-    }
-    const bool doCfa = cfaSigG > 0.0f && cfaAlpha > 0.001f && iso >= 400.0f;
 
     {
         void *args[] = {&pBayer, &W, &H, (void *)&filters,
@@ -1053,15 +890,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         if (rc != kCudaSuccess) return failLaunch("k_scale", rc);
     }
     profMark("scale");
-    if (doCfa) {
-        float s0 = cfaSigR, s1 = cfaSigG, s2 = cfaSigB, alpha = cfaAlpha;
-        void *args[] = {&pBayer, &pCfaSrc, &W, &H, (void *)&filters,
-                        &s0, &s1, &s2, &alpha};
-        rc = launch2d(g_k.cfa, args, W, H);
-        if (rc != kCudaSuccess) return failLaunch("k_cfa", rc);
-        pBayer = pCfaSrc;   // 后续去马赛克直接使用滤波结果
-        profMark("cfa");
-    }
     if (cancelled()) {
         err = L"cancelled";
         return false;
@@ -1092,14 +920,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         rc=launch2d(g_k.xtRgb,rgbArgs,W,H);
         if(rc) return failLaunch("k_xt_rgb",rc);
     } else if (useRcd) {
-        // 方向图必须每帧清零：arena 跨解码复用，k_dht_hots 用 |=64 标记
-        // 热点。残留位会让 k_dht_finish 回填上一帧的 Bayer 值。
-        {
-            size_t np = (size_t)PW * PH;
-            rc = a.cuMemsetD32(pNdir, 0, (np + 3) / 4);
-            if (rc != kCudaSuccess) return failLaunch("清空 RCD 热点图失败", rc);
-        }
-        // ---- RCD：初始化 padded 平面 ----
         {
             void *args[] = {&pBayer, &W, &H, (void *)&filters2, &PW,
                             &pDR,    &pDG, &pDB};
@@ -1107,20 +927,11 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if (rc != kCudaSuccess) return failLaunch("k_dht_init(rcd)", rc);
         }
         profMark("rcd_init");
-        // ---- RCD：热点检测 + 应用 ----
-        {
-            void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
-                            &pNdir, &pHot};
-            rc = launch2d(g_k.dhtHots, args, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_hots(rcd)", rc);
-            void *argsA[] = {&pHot, &pNdir, &W, &H, (void *)&filters2, &PW,
-                             &pDR,  &pDG,   &pDB};
-            rc = launch2d(g_k.dhtHotsApply, argsA, W, H);
-            if (rc != kCudaSuccess)
-                return failLaunch("k_dht_hots_apply(rcd)", rc);
-        }
-        profMark("rcd_hots");
-        // ---- RCD：3x3 低通 ----
+        if(amaze){
+            void *a[]={&pDR,&pDG,&pDB,&W,&H,(void*)&filters2,&PW,&pLpf,&pDir};
+            for(auto fn:{g_k.amazeDiff,g_k.amazeSelect,g_k.amazeNyquist,g_k.amazeGreen,g_k.amazeRB,g_k.cross})
+                if((rc=launch2d(fn,a,W,H)))return failLaunch("AMaZE",rc);
+        }else{
         {
             void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
                             &pLpf};
@@ -1144,92 +955,15 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if (rc != kCudaSuccess) return failLaunch("k_rcd_green", rc);
         }
         profMark("rcd_green");
-        // ---- RCD：绿色去棋盘 ----
         {
-            void *args[] = {&pDG, &W, &H, (void *)&filters2, &PW, &pLpf};
-            rc = launch2d(g_k.rcdDebiasH, args, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_rcd_debias_h", rc);
-            void *argsV[] = {&pDG, &W, &H, (void *)&filters2, &PW, &pLpf};
-            rc = launch2d(g_k.rcdDebiasV, argsV, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_rcd_debias_v", rc);
+            void *a[]={&pDR,&pDG,&pDB,&W,&H,(void*)&filters2,&PW,&pLpf,&pDir};
+            if((rc=launch2d(g_k.pq,a,W,H)))return failLaunch("RCD diagonal discrimination",rc);
+            if((rc=launch2d(g_k.diag,a,W,H)))return failLaunch("RCD diagonal",rc);
+            if((rc=launch2d(g_k.cross,a,W,H)))return failLaunch("RCD green sites",rc);
         }
-        profMark("rcd_debias");
-        if (cancelled()) {
-            err = L"cancelled";
-            return false;
-        }
-        // ---- RCD：R/B 条带重建 ----
-        // 每条带带 40 行上下边距，10 个 vec4 scratch 平面跨条带复用。
-        {
-            const int margin = 40;
-            int ps = rbSH * W;
-            for (int cy0 = 0; cy0 < H; cy0 += rbCore) {
-                int cy1 = std::min(H, cy0 + rbCore);
-                int ty0 = std::max(0, cy0 - margin);
-                int ty1 = std::min(H, cy1 + margin);
-                int rows = ty1 - ty0;
-                {
-                    void *args[] = {&pDR, &pDG, &pDB, (void *)&filters2,
-                                    &W, &H, &PW, &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbPrepare, args, W, rows);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_prepare", rc);
-                }
-                {
-                    void *args[] = {(void *)&filters2, &W, &H,
-                                    &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbStats, args, W, rows);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_stats", rc);
-                }
-                {
-                    void *args[] = {&W, &H, &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbCoef, args, W, (rows + 1) / 2);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_coef", rc);
-                }
-                {
-                    void *args[] = {&W, &H, &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbAverage, args, W, rows);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_average", rc);
-                }
-                {
-                    void *args[] = {&pDG, &W, &H, &PW,
-                                    &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbTentative, args, W, (rows + 3) / 4);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_tentative", rc);
-                }
-                {
-                    void *args[] = {&pDR, &pDG, &pDB, (void *)&filters2,
-                                    &W, &H, &PW, &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbResidual, args, W, rows);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_residual", rc);
-                }
-                {
-                    void *args[] = {&W, &H, &pRbScr, &ps, &ty0, &ty1};
-                    rc = launch2d(g_k.rcdRbSmooth, args, W, rows);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_smooth", rc);
-                }
-                {
-                    void *args[] = {&pDR, &pDG, &pDB, (void *)&filters2,
-                                    &W, &H, &PW, &pRbScr, &ps,
-                                    &ty0, &ty1, &cy0, &cy1};
-                    rc = launch2d(g_k.rcdRbOut, args, W, (rows + 3) / 4);
-                    if (rc != kCudaSuccess)
-                        return failLaunch("k_rcd_rb_out", rc);
-                }
-                if (cancelled()) {
-                    err = L"cancelled";
-                    return false;
-                }
-            }
         }
         profMark("rcd_rb");
-        // ---- RCD：恢复热点 + 高光混合 + 色彩矩阵 ----
+        // ---- RCD：高光混合 + 色彩矩阵 ----
         {
             void *args[] = {&pDR,    &pDG,    &pDB,    &pBayer, &pNdir,
                             &W,      &H,      (void *)&filters2, &PW,
@@ -1248,11 +982,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         }
         profMark("rcd_finish");
     } else if (useDht) {
-        // 方向图必须每帧清零：arena 跨解码复用，且 k_dht_hots 用 |=64 标记
-        // 热点、方向内核用 |= 累积。上帧残留的 bit64/方向位会把上一张
-        // （或不同尺寸）的热点当成当前帧热点，k_dht_finish 直接回填原始
-        // Bayer 值，导致 2x2 马赛克与散落黑点。显存布局随 W/H 变化，
-        // 只有显式清零才能保证干净起点。
         {
             size_t np = (size_t)PW * PH;
             rc = a.cuMemsetD32(pNdir, 0, (np + 3) / 4);
@@ -1297,18 +1026,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if (rc != kCudaSuccess) return failLaunch("k_dht_init", rc);
         }
         profMark("dht_init");
-        // ---- DHT：热点检测 + 应用 ----
-        {
-            void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
-                            &pNdir, &pHot};
-            rc = launch2d(g_k.dhtHots, args, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_hots", rc);
-            void *argsA[] = {&pHot, &pNdir, &W, &H, (void *)&filters2, &PW,
-                             &pDR,  &pDG,   &pDB};
-            rc = launch2d(g_k.dhtHotsApply, argsA, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_hots_apply", rc);
-        }
-        profMark("dht_hots");
         // ---- DHT：水平/垂直方向图 ----
         {
             void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
@@ -1335,7 +1052,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         }
         profMark("refine_ihv");
         // Confidence scale in white-balanced 16-bit green units.
-        float floorG=iso>=400.f?std::clamp(std::max(3.5f*cfaSigG,5.f*std::sqrt(iso)),48.f,1050.f):0.f;
+        float floorG=iso>=400.f?std::clamp(5.f*std::sqrt(iso),48.f,1050.f):0.f;
         // ---- DHT：缺失绿色 ----
         {
             void *args[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
@@ -1374,7 +1091,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             err = L"cancelled";
             return false;
         }
-        // ---- DHT：恢复热点 + 高光混合 + 色彩矩阵 ----
+        // ---- DHT：高光混合 + 色彩矩阵 ----
         {
             void *args[] = {&pDR,    &pDG,    &pDB,    &pBayer, &pNdir,
                             &W,      &H,      (void *)&filters2, &PW,
@@ -1455,28 +1172,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         }
     }
 
-    // ---- 色度净化：只处理 Cb/Cr，亮度 Y 全分辨率保留（高 ISO 彩色脏点） ----
-    if (doChroma) {
-        void *argsD[] = {&pLH0, &pLH1,     &pLH2,     &W,         &H,
-                         &HW,   &HH,       &pChromaY, &pChromaCb, &pChromaCr};
-        rc = launch2d(g_k.chromaDown, argsD, HW, HH);
-        if (rc != kCudaSuccess) return failLaunch("k_chroma_down", rc);
-        void *argsH[] = {&pChromaY, &pChromaCb, &pChromaCr,     &HW,
-                         &HH,       &chromaR,   &chromaSs,      &chromaInv2y,
-                         &chromaInv2c, &pChromaTb, &pChromaTr};
-        rc = launch2d(g_k.chromaH, argsH, HW, HH);
-        if (rc != kCudaSuccess) return failLaunch("k_chroma_h", rc);
-        void *argsV[] = {&pChromaY, &pChromaTb, &pChromaTr, &HW, &HH, &chromaR,
-                         &chromaSs, &chromaInv2y, &chromaInv2c, &pChromaCb,
-                         &pChromaCr};
-        rc = launch2d(g_k.chromaV, argsV, HW, HH);
-        if (rc != kCudaSuccess) return failLaunch("k_chroma_v", rc);
-        void *argsU[] = {&pChromaCb, &pChromaCr, &HW, &HH, &W, &H,
-                         &pLH0,      &pLH1,      &pLH2};
-        rc = launch2d(g_k.chromaUp, argsU, W, H);
-        if (rc != kCudaSuccess) return failLaunch("k_chroma_up", rc);
-        profMark("chroma");
-    }
     if(mapBytes){
         CUdeviceptr map=base+oDcp;
         int nh=correction->hues,ns=correction->sats;
@@ -1496,13 +1191,13 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
 
     // ---- 调试输出：最终 16-bit RGB ----
     if (debugRGB) {
-        std::vector<uint16_t> tmp(N);
+        std::vector<float> tmp(N);
         debugRGB->resize(N * 3);
         CUdeviceptr planes[3] = {pLH0, pLH1, pLH2};
         for (int c = 0; c < 3; ++c) {
-            rc = a.cuMemcpyDtoH(tmp.data(), planes[c], N * 2);
+            rc = a.cuMemcpyDtoH(tmp.data(), planes[c], N * 4);
             if (rc != kCudaSuccess) return failLaunch("下载调试 RGB 失败", rc);
-            for (size_t i = 0; i < N; ++i) (*debugRGB)[i * 3 + c] = tmp[i];
+            for(size_t i=0;i<N;i++) (*debugRGB)[i*3+c]=uint16_t(std::clamp(tmp[i],0.f,65535.f));
         }
     }
 
@@ -1512,7 +1207,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     float sceneGain = 1.0f;
     int sceneP50Bin = -1;
     if (tone == 1) {
-        // 先在场景线性平面（去马赛克+色度净化之后）测亮度中位数。
+        // Meter scene luminance before display mapping.
         // 采样网格与整数公式与 CPU ComputeSceneHistogram 完全相同。
         rc = a.cuMemsetD32(pSceneHist, 0, 256);
         if (rc != kCudaSuccess) return failLaunch("清零场景直方图失败", rc);
@@ -1560,11 +1255,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     img->sceneP50Bin = sceneP50Bin;
 
     {
-        // Bayer scratch is dead after demosaicing. Write luma while encoding
-        // BGRA, then compute a single histogram from the final pixels.
-        CUdeviceptr pLum=(opt.sharpen && opt.sharpenAmount>0)?pBayer:0;
         void *args[] = {&pLH0, &pLH1, &pLH2, &W, &H, &pLut, &tone,
-                        &pAgxY, &pAgxO, &flip, &pOut, &ow, &oh, &pLum};
+                        &pAgxY, &pAgxO, &flip, &pOut, &ow, &oh};
         size_t totalPix = (size_t)ow * oh;
         unsigned threads = 256;
         unsigned blocks = (unsigned)std::min<size_t>((totalPix + threads - 1) / threads, 4096);
@@ -1572,13 +1264,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         rc = a.cuLaunchKernel(g_k.display, blocks, 1, 1, threads, 1, 1, 0, nullptr,
                               args, nullptr);
         if (rc != kCudaSuccess) return failLaunch("k_display", rc);
-        if(pLum){
-            int amt=opt.sharpenAmount,th=SharpenThreshold(iso);
-            void *argsS[]={&pOut,&pLum,&ow,&oh,&amt,&th};
-            rc=launch2d(g_k.sharpen,argsS,ow,oh);
-            if(rc!=kCudaSuccess)return failLaunch("k_sharpen",rc);
-            profMark("k_sharpen");
-        }
         {
             void *argsH[] = {&pOut, &ow, &oh, &pGHist};
             size_t totalPix = (size_t)ow * oh;

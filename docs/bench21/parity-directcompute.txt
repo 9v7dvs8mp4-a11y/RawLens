@@ -1,0 +1,12 @@
+frame=1 cuda=0 dx=1 resident=1 bytes=69850464 differences=0 gain=2.639648/2.639648 ms=486.8/183.1
+frame=2 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=2.942383/2.942383 ms=275.4/276.6
+frame=3 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=1.901367/1.901367 ms=269.0/261.6
+frame=4 cuda=0 dx=1 resident=1 bytes=178989732 differences=0 gain=2.314453/2.314453 ms=264.1/226.1
+frame=5 cuda=0 dx=1 resident=1 bytes=178989732 differences=0 gain=2.859375/2.859375 ms=268.4/228.9
+frame=6 cuda=0 dx=1 resident=1 bytes=178989732 differences=0 gain=2.129883/2.129883 ms=271.0/230.3
+frame=7 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=2.085938/2.085938 ms=268.7/274.4
+frame=8 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=1.767578/1.767578 ms=266.5/274.2
+frame=9 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=2.327148/2.327148 ms=266.0/273.3
+frame=10 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=1.000000/1.000000 ms=265.6/259.1
+frame=11 cuda=0 dx=1 resident=1 bytes=180489344 differences=0 gain=4.576172/4.576172 ms=266.9/260.8
+frame=12 cuda=0 dx=1 resident=1 bytes=178989732 differences=0 gain=6.354492/6.354492 ms=264.2/260.2

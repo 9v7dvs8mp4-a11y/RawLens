@@ -79,81 +79,6 @@ extern "C" __global__ void k_scale(unsigned short *bayer, int W, int H,
     bayer[i] = (unsigned short)clip16((int)((float)bayer[i] * sm));
 }
 
-// ---------------------------------------------------- CFA structural pre-filter
-// 去马赛克之前的 CFA 结构自适应降噪：每个位点用上下左右 4 个同色邻点
-// （间隔 2 的 Bayer 同色网格）做加权平均。权重的差值尺度取该通道的噪声
-// 估计 sig，邻域差值在噪声带内（真实平坦区）时近似等权平均，噪声方差
-// 明显下降；差值超出噪声（真实纹理/边缘）时权重迅速衰减，并用 5 点散布
-// 门控整体混合量，避免让去马赛克看到被抹平的细节。只作用于解码输入，
-// 不是显示层的降噪/模糊。
-extern "C" __global__ void k_cfa(const unsigned short *src,
-                                 unsigned short *dst, int W, int H,
-                                 unsigned int filters, float sigR, float sigG,
-                                 float sigB, float alpha) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = y * W + x;
-    float v0 = (float)src[p];
-    // 所有跳过滤波的位点都必须把源样本原样写到目标。读写分离后目标缓冲
-    // 在未写入处是未初始化数据，直接 return 会让图像边界和饱和邻域变成
-    // 随机花屏（原地滤波时缓冲区本来就是原值，才没有暴露）。
-    if (x < 2 || x >= W - 2 || y < 2 || y >= H - 2) {
-        dst[p] = src[p];
-        return;
-    }
-    int c = fc_of(filters, y, x);
-    float sig = c == 0 ? sigR : (c == 2 ? sigB : sigG);
-    // 饱和像素及其邻域不参与：高光混合依赖 R/G/B 的通道比例，改动单通道
-    // 会在镜面高光上产生品红/绿色边。先看 8 个紧邻样本，再看 4 个同色邻点。
-    if (v0 >= 65000.0f) {
-        dst[p] = src[p];
-        return;
-    }
-    {
-        int hot = 0;
-        for (int dy = -1; dy <= 1; ++dy) {
-            const unsigned short *r = src + p + dy * W;
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx | dy) hot += (r[dx] >= 65000);
-            }
-        }
-        if (hot) {
-            dst[p] = src[p];
-            return;
-        }
-    }
-    int q[4];
-    q[0] = p - 2;
-    q[1] = p + 2;
-    q[2] = p - 2 * W;
-    q[3] = p + 2 * W;
-    const float inv = 1.0f / (2.0f * sig * sig);
-    // 中心样本权重恒为 1：既让平坦区等价于 5 点平均（降噪更充分），又保证
-    // 四邻权重全部下溢为 0 时 sw 不为 0（否则 0/0 得到 NaN，写回 0 会在
-    // 镜面高光上留下品红噪点）。
-    float sw = 1.0f, sv = v0, mn = v0, mx = v0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float v = (float)src[q[i]];
-        if (v >= 65000.0f) {
-            dst[p] = src[p];
-            return;
-        }
-        float d = v - v0;
-        float w = __expf(-d * d * inv);
-        sw += w;
-        sv += w * v;
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-    }
-    // 5 点散布门控：纯噪声下散布通常 < 3.2 sig；单像素亮斑/暗斑（散布远超
-    // 噪声）不参与混合，避免在细边缘上抹出彩色边。
-    float ds = fmaxf((mx - mn) - 3.2f * sig, 0.0f);
-    float gate = __expf(-ds * ds / (2.0f * sig * sig));
-    float out = v0 + alpha * gate * (sv / sw - v0);
-    dst[p] = (unsigned short)clip16((int)(out + 0.5f));
-}
 
 // ------------------------------------------------------------ AHD green H / V
 extern "C" __global__ void k_green(const unsigned short *bayer, int W, int H,
@@ -350,8 +275,8 @@ extern "C" __global__ void k_border(const unsigned short *bayer, int W, int H,
                                     float p2, int clip, float m00, float m01,
                                     float m02, float m10, float m11, float m12,
                                     float m20, float m21, float m22,
-                                    unsigned short *orR, unsigned short *orG,
-                                    unsigned short *orB) {
+                                    float *orR, float *orG,
+                                    float *orB) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
@@ -375,9 +300,9 @@ extern "C" __global__ void k_border(const unsigned short *bayer, int W, int H,
     int G = (f == 1 || cnt[1] == 0) ? (int)bayer[i] : sum[1] / cnt[1];
     int B = (f == 2 || cnt[2] == 0) ? (int)bayer[i] : sum[2] / cnt[2];
     blend_rgb(clip, p0, p1, p2, R, G, B);
-    orR[i] = (unsigned short)clip16((int)(m00 * (float)R + m01 * (float)G + m02 * (float)B));
-    orG[i] = (unsigned short)clip16((int)(m10 * (float)R + m11 * (float)G + m12 * (float)B));
-    orB[i] = (unsigned short)clip16((int)(m20 * (float)R + m21 * (float)G + m22 * (float)B));
+    orR[i] = m00 * (float)R + m01 * (float)G + m02 * (float)B;
+    orG[i] = m10 * (float)R + m11 * (float)G + m12 * (float)B;
+    orB[i] = m20 * (float)R + m21 * (float)G + m22 * (float)B;
 }
 
 // ------------------------------- combine + blend + color matrix (interior)
@@ -391,8 +316,8 @@ extern "C" __global__ void k_finish(const unsigned short *hr,
                                     float p0, float p1, float p2, int clip,
                                     float m00, float m01, float m02, float m10,
                                     float m11, float m12, float m20, float m21,
-                                    float m22, unsigned short *orR,
-                                    unsigned short *orG, unsigned short *orB) {
+                                    float m22, float *orR,
+                                    float *orG, float *orB) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x < 5 || x >= W - 5 || y < 5 || y >= H - 5) return;
@@ -420,9 +345,9 @@ extern "C" __global__ void k_finish(const unsigned short *hr,
         B = (int)hb[i];
     }
     blend_rgb(clip, p0, p1, p2, R, G, B);
-    orR[i] = (unsigned short)clip16((int)(m00 * (float)R + m01 * (float)G + m02 * (float)B));
-    orG[i] = (unsigned short)clip16((int)(m10 * (float)R + m11 * (float)G + m12 * (float)B));
-    orB[i] = (unsigned short)clip16((int)(m20 * (float)R + m21 * (float)G + m22 * (float)B));
+    orR[i] = m00 * (float)R + m01 * (float)G + m02 * (float)B;
+    orG[i] = m10 * (float)R + m11 * (float)G + m12 * (float)B;
+    orB[i] = m20 * (float)R + m21 * (float)G + m22 * (float)B;
 }
 
 // =====================================================================
@@ -526,93 +451,6 @@ extern "C" __global__ void k_cfa_stats(const unsigned short *bayer, int W,
     }
 }
 
-// Hot-pixel detection (LibRaw hide_hots). Writes HOT flag and replacement
-// into hotVal; the caller applies them in a second kernel, so neighbours
-// are always read from the untouched original data.
-extern "C" __global__ void k_dht_hots(const float *rr, const float *gg,
-                                      const float *bb, int W, int H,
-                                      unsigned int filters, int PW,
-                                      unsigned char *ndir, float *hotVal) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    int i = y * W + x;
-    int c = fc_of(filters, y, x);
-    if (c == 3) c = 1;
-    const float *P = dht_plane(rr, gg, bb, c);
-
-    const float *Q = nullptr;
-    const float *R = nullptr;
-    float gx1, gx2, gy1, gy2;
-    if (c != 1) {
-        Q = gg;
-        R = gg;
-        gx1 = gg[p + 1];
-        gx2 = gg[p - 1];
-        gy1 = gg[p + PW];
-        gy2 = gg[p - PW];
-    } else {
-        int js = fc_of(filters, y, 0) & 1;
-        int kc = fc_of(filters, y, js);
-        if (kc == 3) kc = 1;
-        Q = dht_plane(rr, gg, bb, kc);
-        R = dht_plane(rr, gg, bb, kc ^ 2);
-        gx1 = Q[p + 1];
-        gx2 = Q[p - 1];
-        gy1 = R[p + PW];
-        gy2 = R[p - PW];
-    }
-    float cv = P[p];
-    float vx1 = P[p + 2], vx2 = P[p - 2];
-    float vy1 = P[p + 2 * PW], vy2 = P[p - 2 * PW];
-    bool hi = cv > vx1 && cv > vx2 && cv > vy1 && cv > vy2 && cv > gx1 &&
-              cv > gx2 && cv > gy1 && cv > gy2;
-    bool lo = cv < vx1 && cv < vx2 && cv < vy1 && cv < vy2 && cv < gx1 &&
-              cv < gx2 && cv < gy1 && cv < gy2;
-    if (!hi && !lo) return;
-    float avg = 0;
-#pragma unroll
-    for (int dy = -2; dy <= 2; dy += 2)
-#pragma unroll
-        for (int dx = -2; dx <= 2; dx += 2) {
-            if (dx == 0 && dy == 0) continue;
-            avg += P[p + dy * PW + dx];
-        }
-    avg *= 0.125f;
-    if (dht_dist(cv, avg) <= 64.0f) return;
-
-    float dv, dh;
-    if (c != 1) {
-        dv = dht_dist(P[p - 2 * PW] * gg[p - PW], P[p + 2 * PW] * gg[p + PW]);
-        dh = dht_dist(P[p - 2] * gg[p - 1], P[p + 2] * gg[p + 1]);
-    } else {
-        dv = dht_dist(gg[p - 2 * PW] * R[p - PW], gg[p + 2 * PW] * R[p + PW]);
-        dh = dht_dist(gg[p - 2] * Q[p - 1], gg[p + 2] * Q[p + 1]);
-    }
-    ndir[p] |= 64;
-    hotVal[i] = dv > dh ? (vx1 + vx2) * 0.5f : (vy1 + vy2) * 0.5f;
-}
-
-extern "C" __global__ void k_dht_hots_apply(const float *hotVal,
-                                            unsigned char *ndir, int W, int H,
-                                            unsigned int filters, int PW,
-                                            float *rr, float *gg, float *bb) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    if (!(ndir[p] & 64)) return;
-    int c = fc_of(filters, y, x);
-    if (c == 3) c = 1;
-    float v = hotVal[y * W + x];
-    if (c == 0)
-        rr[p] = v;
-    else if (c == 1)
-        gg[p] = v;
-    else
-        bb[p] = v;
-}
 
 __device__ __forceinline__ int dht_hv_grb(const float *P, const float *G, int p, int PW) {
     float hv1 = 2.0f * G[p - PW] / (P[p - 2 * PW] + P[p]);
@@ -787,11 +625,6 @@ extern "C" __global__ void k_dht_greens(float *rr, float *gg, float *bb, int W,
         float balance=fminf(gs,ps)/fmaxf(1.f,fmaxf(gs,ps));
         k*=fminf(1.f,fmaxf(0.f,(balance-.42f)*3.f));
         eg+=k*(v*(gs+32.f)/(ps+32.f)-eg);
-    }else if(floorG>0.f){
-        float ref=.32f*floorG;
-        float energy=fmaxf(ax,ay);
-        float k=ref*ref/(ref*ref+energy*energy);
-        eg+=k*(.25f*(l+r+u+d)-eg);
     }
     if (eg > chmax1)
         eg = chmax1;
@@ -1022,7 +855,7 @@ extern "C" __global__ void k_dht_rbhv(float *rr, float *gg, float *bb, int W,
     bb[p] = eg_b;
 }
 
-// Restore hot pixels, blend highlights and convert to sRGB output planes.
+// Blend highlights and transform to floating-point working RGB.
 extern "C" __global__ void k_dht_finish(const float *rr, const float *gg,
                                         const float *bb,
                                         const unsigned short *bayer,
@@ -1032,9 +865,9 @@ extern "C" __global__ void k_dht_finish(const float *rr, const float *gg,
                                         float m00, float m01, float m02,
                                         float m10, float m11, float m12,
                                         float m20, float m21, float m22,
-                                        unsigned short *orR,
-                                        unsigned short *orG,
-                                        unsigned short *orB) {
+                                        float *orR,
+                                        float *orG,
+                                        float *orB) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
@@ -1043,47 +876,18 @@ extern "C" __global__ void k_dht_finish(const float *rr, const float *gg,
     int c = fc_of(filters, y, x);
     if (c == 3) c = 1;
     float fr = rr[p], fg = gg[p], fb = bb[p];
-    if (ndir[p] & 64) {
-        float v = (float)bayer[i];
-        if (c == 0)
-            fr = v;
-        else if (c == 1)
-            fg = v;
-        else
-            fb = v;
-    }
     int R = (int)fr, G = (int)fg, B = (int)fb;
     R = R < 0 ? 0 : (R > 65535 ? 65535 : R);
     G = G < 0 ? 0 : (G > 65535 ? 65535 : G);
     B = B < 0 ? 0 : (B > 65535 ? 65535 : B);
     blend_rgb(clip, p0, p1, p2, R, G, B);
-    orR[i] = (unsigned short)clip16(
-        (int)(m00 * (float)R + m01 * (float)G + m02 * (float)B));
-    orG[i] = (unsigned short)clip16(
-        (int)(m10 * (float)R + m11 * (float)G + m12 * (float)B));
-    orB[i] = (unsigned short)clip16(
-        (int)(m20 * (float)R + m21 * (float)G + m22 * (float)B));
+    orR[i] = m00 * (float)R + m01 * (float)G + m02 * (float)B;
+    orG[i] = m10 * (float)R + m11 * (float)G + m12 * (float)B;
+    orB[i] = m20 * (float)R + m21 * (float)G + m22 * (float)B;
 }
 
 // =====================================================================
-// GPU RCD（Ratio Corrected Demosaicing）
-// 依据 Luis Sanz Rodríguez 公开发表的方法描述独立实现，未复制参考代码。
-// R/B 重建采用色差最小二乘模型：在水平窗口内累积 G/X 的一二阶矩，
-// 拟合 X = a*G + b，再做残差修正、临界值平滑和加权合成。该结构参考
-// RapidRAW / Furka Engine 公开的 WGSL 实现思路，CUDA 代码为独立编写。
-// 平面沿用 DHT 的 4 像素 padding 布局，数值归一化到 [0,1]。
-//
-// 阶段：
-//   1. 7 抽头高通过滤 [1,-3,-1,6,-1,-3,1] 在 3 个相邻位置求平方和，
-//      得到垂直/水平粗糙度 V/H，d = V/(V+H)。
-//   2. 3x3 高斯低通 L。
-//   3. 绿色：N/S/W/E 四个比例校正估计，按方向梯度混合，再按 d 融合；
-//      比例项分母使用随梯度衰减的 epsilon，平坦区更稳、边缘更利。
-//   4. 绿色去棋盘：signed G 的 7x7 二项式低通，在 R/B 位置减去 2x，
-//      限幅按 7x7 加权绿色电平计算。
-//   5. R/B：分条带 rb_prepare -> stats -> coef -> average -> tentative
-//      -> residual -> smooth -> out，scratch 为 10 个 vec4 平面。
-// =====================================================================
+// Directional reconstruction based on Luis Sanz Rodriguez, RCD.
 
 __device__ __forceinline__ int rcd_p(int PW, int x, int y) {
     return (y + 4) * PW + (x + 4);
@@ -1164,7 +968,7 @@ extern "C" __global__ void k_rcd_dir(const float *rr, const float *gg,
                                      float *dir) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 3 || x >= W - 3 || y < 3 || y >= H - 3) return;
+    if(x>=W||y>=H)return;
     float vm = rcd_hp7(rr, gg, bb, filters, PW, x, y - 1, 0, 1);
     float v0 = rcd_hp7(rr, gg, bb, filters, PW, x, y, 0, 1);
     float vp = rcd_hp7(rr, gg, bb, filters, PW, x, y + 1, 0, 1);
@@ -1176,745 +980,212 @@ extern "C" __global__ void k_rcd_dir(const float *rr, const float *gg,
     dir[rcd_p(PW, x, y)] = V / (V + Hh);
 }
 
-// 比例项自适应 epsilon：梯度接近平坦时取 1e-4，边缘时收窄到 1e-5。
-__device__ __forceinline__ float rcd_cardinal_eps(float grad) {
-    const float eps = 1e-5f;
-    const float flat = eps + 1e-4f;
-    const float edge = eps + 1e-3f;
-    float u = (grad - flat) * (1.0f / (edge - flat));
-    u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
-    return eps * (1.0f - u * u * (3.0f - 2.0f * u));
+// RGB planes use sensor units. Only the missing components may be written.
+// Separate dispatches enforce dependencies between diagonal and axial sites.
+#define BAYER_ARGS float *r,float *g,float *b,int w,int h,unsigned f,int s,float *tmp,float *dir
+#define SITE int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y; \
+    if(x>=w||y>=h)return; int p=(y+4)*s+x+4,c=fc_of(f,y,x)
+__device__ __forceinline__ float preferAxis(const float *q,int s){
+    float a=q[0],b=.25f*(q[-s-1]+q[-s+1]+q[s-1]+q[s+1]);
+    return fabsf(b-.5f)>fabsf(a-.5f)?b:a;
 }
-
-// 绿色插值（仅 R/B 位置）。
-extern "C" __global__ void k_rcd_green(float *rr, float *gg, float *bb, int W,
-                                       int H, unsigned int filters, int PW,
-                                       const float *lpf, const float *dir) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 4 || x >= W - 4 || y < 4 || y >= H - 4) return;
-    int c = fc_of(filters, y, x);
-    if (c == 1 || c == 3) return;
-    const float eps = 1e-5f;
-    int p = rcd_p(PW, x, y);
-
-    float dc = dir[p];
-    float dn = 0.25f * (dir[p - PW - 1] + dir[p - PW + 1] + dir[p + PW - 1] +
-                        dir[p + PW + 1]);
-    float disc = (fabsf(0.5f - dc) < fabsf(0.5f - dn)) ? dn : dc;
-    disc = disc < 0.0f ? 0.0f : (disc > 1.0f ? 1.0f : disc);
-
-    float c0 = rcd_cfa(rr, gg, bb, filters, PW, x, y);
-    float n1 = rcd_cfa(rr, gg, bb, filters, PW, x, y - 1);
-    float s1 = rcd_cfa(rr, gg, bb, filters, PW, x, y + 1);
-    float w1 = rcd_cfa(rr, gg, bb, filters, PW, x - 1, y);
-    float e1 = rcd_cfa(rr, gg, bb, filters, PW, x + 1, y);
-    float n2 = rcd_cfa(rr, gg, bb, filters, PW, x, y - 2);
-    float s2 = rcd_cfa(rr, gg, bb, filters, PW, x, y + 2);
-    float w2 = rcd_cfa(rr, gg, bb, filters, PW, x - 2, y);
-    float e2 = rcd_cfa(rr, gg, bb, filters, PW, x + 2, y);
-    float n3 = rcd_cfa(rr, gg, bb, filters, PW, x, y - 3);
-    float s3 = rcd_cfa(rr, gg, bb, filters, PW, x, y + 3);
-    float w3 = rcd_cfa(rr, gg, bb, filters, PW, x - 3, y);
-    float e3 = rcd_cfa(rr, gg, bb, filters, PW, x + 3, y);
-    float n4 = rcd_cfa(rr, gg, bb, filters, PW, x, y - 4);
-    float s4 = rcd_cfa(rr, gg, bb, filters, PW, x, y + 4);
-    float w4 = rcd_cfa(rr, gg, bb, filters, PW, x - 4, y);
-    float e4 = rcd_cfa(rr, gg, bb, filters, PW, x + 4, y);
-
-    float l0 = lpf[p];
-    float ln2 = lpf[p - 2 * PW];
-    float ls2 = lpf[p + 2 * PW];
-    float lw2 = lpf[p - 2];
-    float le2 = lpf[p + 2];
-
-    float ng = eps + fabsf(n1 - s1) + fabsf(c0 - n2) + fabsf(n1 - n3) +
-               fabsf(n2 - n4);
-    float sg = eps + fabsf(s1 - n1) + fabsf(c0 - s2) + fabsf(s1 - s3) +
-               fabsf(s2 - s4);
-    float wg = eps + fabsf(w1 - e1) + fabsf(c0 - w2) + fabsf(w1 - w3) +
-               fabsf(w2 - w4);
-    float eg = eps + fabsf(e1 - w1) + fabsf(c0 - e2) + fabsf(e1 - e3) +
-               fabsf(e2 - e4);
-
-    float num = 2.0f * l0 + rcd_cardinal_eps(fmaxf(fmaxf(ng, sg), fmaxf(wg, eg)));
-    float nEst = n1 * num / (eps + l0 + ln2);
-    float sEst = s1 * num / (eps + l0 + ls2);
-    float wEst = w1 * num / (eps + l0 + lw2);
-    float eEst = e1 * num / (eps + l0 + le2);
-
-    float vEst = (sg * nEst + ng * sEst) / (ng + sg);
-    float hEst = (wg * eEst + eg * wEst) / (eg + wg);
-    float g = disc * hEst + (1.0f - disc) * vEst;
-    g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-    gg[p] = g * 65535.0f;
+__device__ __forceinline__ float ratioAxis(const float* v,const float* g,const float* l,int d){
+    float common=.65535f+fabsf(g[d]-g[-d]);
+    float a=common+fabsf(v[0]-v[-2*d])+fabsf(g[-d]-g[-3*d])+fabsf(v[-2*d]-v[-4*d]);
+    float z=common+fabsf(v[0]-v[2*d])+fabsf(g[d]-g[3*d])+fabsf(v[2*d]-v[4*d]);
+    float lo=g[-d]*(1.f+(l[0]-l[-2*d])/(1e-5f+l[0]+l[-2*d]));
+    float hi=g[d]*(1.f+(l[0]-l[2*d])/(1e-5f+l[0]+l[2*d]));
+    return (z*lo+a*hi)/(a+z);
 }
-
-// 去棋盘：signed green 的水平 7 抽头二项式低通；同时保存电平。
-extern "C" __global__ void k_rcd_debias_h(const float *gg, int W, int H,
-                                          unsigned int filters, int PW,
-                                          float *tmp) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 3 || x >= W - 3 || y < 2 || y >= H - 2) return;
-    int p = rcd_p(PW, x, y);
-    float v = 0.0f;
-    float level = 0.0f;
-    for (int k = -3; k <= 3; ++k) {
-        int pk = p + k;
-        float s = gg[pk] * (1.0f / 65535.0f);
-        float a = fabsf(s);
-        int cc = fc_of(filters, y, x + k);
-        if (cc == 1 || cc == 3) s = -s;
-        int w = k == -3 || k == 3 ? 1 : (k == -2 || k == 2 ? 6 : (k == -1 || k == 1 ? 15 : 20));
-        v += (float)w * s;
-        level += (float)w * a;
+// Recover green at a missing site using phase-matched local color ratios
+// when the two axial predictions are unreliable on dense textures.
+__device__ __forceinline__ float textureGreen(float est,const float *v,const float *g,int s){
+    float h=v[-2]+v[2],a=v[-2*s]+v[2*s],x=g[-1]+g[1],y=g[-s]+g[s];
+    float eh=fabsf(2*v[0]-h)+fabsf(g[-1]-g[1]);
+    float ev=fabsf(2*v[0]-a)+fabsf(g[-s]-g[s]);
+    float gate=64.f+.077f*(x+y);
+    float least=fminf(eh,ev);
+    if(least>gate){
+        float raw=4*v[0]+2*(h+a)+v[-2*s-2]+v[-2*s+2]+v[2*s-2]+v[2*s+2];
+        float green=2*(x+y)+g[-2*s-1]+g[-2*s+1]+g[2*s-1]+g[2*s+1]
+                   +g[-s-2]+g[-s+2]+g[s-2]+g[s+2];
+        float confidence=fminf(1.f,(least-gate)/gate)*fminf(1.f,fmaxf(0.f,3.f*(fminf(raw,green)/(1+fmaxf(raw,green))-.48f)));
+        return est+confidence*(v[0]*(green+32.f)/(raw+32.f)-est);
     }
-    tmp[p] = v * (1.0f / 64.0f);
-    tmp[(size_t)PW * (H + 8) + p] = level * (1.0f / 64.0f);
+    // If one axis is virtually constant, use its measured greens.
+    float k=fminf(1.f,fmaxf(0.f,1.f-8.f*(least+32.f)/(fmaxf(eh,ev)+32.f)));
+    return est+k*(.5f*(eh<ev?x:y)-est);
 }
-
-// 垂直方向完成 7x7 低通，并在 R/B 位置减去 2x；限幅按 7x7 加权电平。
-extern "C" __global__ void k_rcd_debias_v(float *gg, int W, int H,
-                                          unsigned int filters, int PW,
-                                          const float *tmp) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 5 || x >= W - 5 || y < 5 || y >= H - 5) return;
-    int c = fc_of(filters, y, x);
-    if (c == 1 || c == 3) return;
-    int p = rcd_p(PW, x, y);
-    size_t np = (size_t)PW * (H + 8);
-    float v = 0.0f;
-    float level = 0.0f;
-    for (int k = -3; k <= 3; ++k) {
-        int w = k == -3 || k == 3 ? 1 : (k == -2 || k == 2 ? 6 : (k == -1 || k == 1 ? 15 : 20));
-        int pk = p + k * PW;
-        v += (float)w * tmp[pk];
-        level += (float)w * tmp[np + pk];
+extern "C" __global__ void k_rcd_green(BAYER_ARGS){
+    SITE;
+    if(c&1)return;
+    float *v=(c==0?r:b)+p;
+    if(x<4||x>=w-4||y<4||y>=h-4){
+        g[p]=.25f*(g[p-s]+g[p+s]+g[p-1]+g[p+1]);return;
     }
-    float g = gg[p] * (1.0f / 65535.0f);
-    float lim = 0.04f * fabsf(level) * (1.0f / 64.0f);
-    float corr = 2.0f * v * (1.0f / 64.0f);
-    if (corr > lim) corr = lim;
-    if (corr < -lim) corr = -lim;
-    g -= corr;
-    g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-    gg[p] = g * 65535.0f;
+    float a=ratioAxis(v,g+p,tmp+p,s),z=ratioAxis(v,g+p,tmp+p,1);
+    g[p]=textureGreen(a+(z-a)*preferAxis(dir+p,s),v,g+p,s);
 }
-
-// =====================================================================
-// RCD R/B 重建：色差最小二乘 + 残差修正 + 边缘感知平滑。
-// 分条带执行，scratch 为 10 个 float4 平面（160 B/px）：
-//   plane 0: STATE / TENTATIVE
-//   plane 1: STATE+1 / REFINED
-//   plane 2..5: STATS；rb_average 之后 2..4 改存水平平均系数
-//   plane 6..8: COEF；plane 6 在 rb_smooth 之后改存 SMOOTH
-//   plane 9: CRIT
-// =====================================================================
-#define RB_RADIUS 4
-#define RB_RUN 4
-#define RB_PAIR 2
-#define RB_AREA 81.0f
-#define RB_EPS 1e-5f
-#define RB_SHOT 1e-4f
-#define RB_TINY 1e-20f
-
-__constant__ float kRbGauss[11] = {
-    0.00386592014f, 0.0285655008f, 0.135335283f, 0.411112291f,
-    0.800737403f,   1.0f,          0.800737403f,  0.411112291f,
-    0.135335283f,   0.0285655008f, 0.00386592014f};
-__constant__ float kRbGaussTotal = 3.7592328f;
-
-__device__ __forceinline__ int rb_clampi(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+__device__ __forceinline__ float band(const float *u,const float *v,int d){
+    // Three consecutive high-pass responses on alternating R/B samples.
+    float q=u[-2*d]+u[2*d],a=v[-d]+v[d];
+    float z=v[-3*d]+v[3*d]-3*q-a+6*u[0];
+    float l=u[-4*d]+u[2*d]-3*(v[-3*d]+v[d])-u[-2*d]-u[0]+6*v[-d];
+    float t=u[4*d]+u[-2*d]-3*(v[3*d]+v[-d])-u[2*d]-u[0]+6*v[d];
+    return .42948f+z*z+l*l+t*t;
 }
-
-__device__ __forceinline__ float4 f4add(float4 a, float4 b) {
-    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+extern "C" __global__ void k_pq(BAYER_ARGS){
+    SITE;
+    if(c&1)return;
+    const float *u=(c==0?r:b)+p,*v=(c==0?b:r)+p;
+    float a=band(u,v,s+1),z=band(u,v,s-1);
+    tmp[p]=a/(a+z);
 }
-__device__ __forceinline__ float4 f4mul(float4 a, float f) {
-    return make_float4(a.x * f, a.y * f, a.z * f, a.w * f);
+__device__ __forceinline__ float deltaAxis(const float *v,const float *g,int d){
+    float base=.65535f+fabsf(v[d]-v[-d]);
+    float a=base+fabsf(v[-d]-v[-3*d])+fabsf(g[0]-g[-2*d]);
+    float z=base+fabsf(v[d]-v[3*d])+fabsf(g[0]-g[2*d]);
+    return (z*(v[-d]-g[-d])+a*(v[d]-g[d]))/(a+z);
 }
-
-__device__ __forceinline__ float4 rb_get(const float4 *s, int plane, int ps,
-                                         int W, int y0, int y1, int x, int y) {
-    int lx = rb_clampi(x, 0, W - 1);
-    int ly = rb_clampi(y, y0, y1 - 1);
-    return s[(size_t)plane * ps + (size_t)(ly - y0) * W + lx];
+extern "C" __global__ void k_diag(BAYER_ARGS){
+    SITE;
+    if((c&1)||x<1||y<1||x>=w-1||y>=h-1)return;
+    float *v=(c==0?b:r)+p;
+    float a=deltaAxis(v,g+p,s+1),z=deltaAxis(v,g+p,s-1);
+    *v=g[p]+a+(z-a)*preferAxis(tmp+p,s);
 }
-
-__device__ __forceinline__ void rb_put(float4 *s, int plane, int ps, int W,
-                                       int y0, int y1, int x, int y, float4 v) {
-    int lx = rb_clampi(x, 0, W - 1);
-    int ly = rb_clampi(y, y0, y1 - 1);
-    s[(size_t)plane * ps + (size_t)(ly - y0) * W + lx] = v;
-}
-
-// 去棋盘后的绿色平面（全局，带 4 像素 padding），归一化到 [0,1]。
-__device__ __forceinline__ float rb_green(const float *gg, int PW, int W, int H,
-                                          int x, int y) {
-    int lx = rb_clampi(x, 0, W - 1);
-    int ly = rb_clampi(y, 0, H - 1);
-    return gg[(size_t)(ly + 4) * PW + (lx + 4)] * (1.0f / 65535.0f);
-}
-
-// 原始 CFA 值（只在非绿色位置调用）。
-__device__ __forceinline__ float rb_pick(const float *rr, const float *bb,
-                                         unsigned int filters, int PW, int W,
-                                         int H, int x, int y) {
-    int lx = rb_clampi(x, 0, W - 1);
-    int ly = rb_clampi(y, 0, H - 1);
-    int c = fc_of(filters, ly, lx);
-    size_t p = (size_t)(ly + 4) * PW + (lx + 4);
-    return (c == 0 ? rr[p] : bb[p]) * (1.0f / 65535.0f);
-}
-
-struct RbCoef {
-    float a;
-    float b;
-    float w0;
-    float w1;
-    float w;
-};
-
-__device__ __forceinline__ RbCoef rb_color_coef(float4 s0, float4 s1) {
-    RbCoef c;
-    float n = fmaxf(s0.x, 1e-12f);
-    float mg = s0.y / n;
-    float mx = s0.z / n;
-    c.a = (s1.y / n - mg * mx) /
-          (s0.w / n - mg * mg + RB_EPS + RB_SHOT * mg);
-    c.b = mx - c.a * mg;
-    float a2 = s1.z / (s1.w + RB_EPS + RB_SHOT * 20.0f * s0.y);
-    float b2 = mx - a2 * mg;
-    float e = (s1.x - 2.0f * a2 * s1.y - 2.0f * b2 * s0.z +
-               a2 * a2 * s0.w + 2.0f * a2 * b2 * s0.y + b2 * b2 * s0.x) / n;
-    float wt = 1.0f / fmaxf(e, 1e-10f);
-    c.w0 = wt * a2;
-    c.w1 = wt * b2;
-    c.w = wt;
-    return c;
-}
-
-// 准备：在每个非绿色位置计算 G/X 的局部电平与拉普拉斯，存两片矩。
-extern "C" __global__ void k_rcd_rb_prepare(
-    const float *rr, const float *gg, const float *bb, unsigned int filters,
-    int W, int H, int PW, float4 *scr, int ps, int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= y1) return;
-    if (fc_of(filters, y, x) == 1) {
-        float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        rb_put(scr, 0, ps, W, y0, y1, x, y, z);
-        rb_put(scr, 1, ps, W, y0, y1, x, y, z);
-        return;
+extern "C" __global__ void k_cross(BAYER_ARGS){
+    SITE;
+    if(!(c&1)||x<2||y<2||x>=w-2||y>=h-2)return;
+    float t=preferAxis(dir+p,s);
+    #pragma unroll
+    for(int j=0;j<2;j++){
+        float *v=(j?r:b)+p;
+        float a=deltaAxis(v,g+p,s),z=deltaAxis(v,g+p,1);
+        *v=g[p]+a+(z-a)*t;
     }
-    float g = rb_green(gg, PW, W, H, x, y);
-    float px = rb_pick(rr, bb, filters, PW, W, H, x, y);
-    float gm = rb_green(gg, PW, W, H, x - 2, y);
-    float gp = rb_green(gg, PW, W, H, x + 2, y);
-    float gu = rb_green(gg, PW, W, H, x, y - 2);
-    float gd = rb_green(gg, PW, W, H, x, y + 2);
-    float lg = 4.0f * g - gm - gp - gu - gd;
-    float xm = rb_pick(rr, bb, filters, PW, W, H, x - 2, y);
-    float xp = rb_pick(rr, bb, filters, PW, W, H, x + 2, y);
-    float xu = rb_pick(rr, bb, filters, PW, W, H, x, y - 2);
-    float xd = rb_pick(rr, bb, filters, PW, W, H, x, y + 2);
-    float lx = 4.0f * px - xm - xp - xu - xd;
-    rb_put(scr, 0, ps, W, y0, y1, x, y,
-           make_float4(1.0f, g, px, g * g));
-    rb_put(scr, 1, ps, W, y0, y1, x, y,
-           make_float4(px * px, g * px, lg * lx, lg * lg));
 }
 
-// 水平 9 点窗口：分别累积红色位置和非红色位置的矩。
-extern "C" __global__ void k_rcd_rb_stats(
-    unsigned int filters, int W, int H, float4 *scr, int ps, int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= y1) return;
-    float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 r1 = r0, u0 = r0, u1 = r0;
-    for (int s = -RB_RADIUS; s <= RB_RADIUS; ++s) {
-        int q = rb_clampi(x + s, 0, W - 1);
-        float4 a = rb_get(scr, 0, ps, W, y0, y1, q, y);
-        float4 b = rb_get(scr, 1, ps, W, y0, y1, q, y);
-        if (fc_of(filters, y, q) == 0) {
-            r0 = f4add(r0, a);
-            r1 = f4add(r1, b);
-        } else {
-            u0 = f4add(u0, a);
-            u1 = f4add(u1, b);
-        }
+// GPU variant of Emil Martinec's AMaZE. Split directional estimates,
+// Nyquist detection, area interpolation and diagonal color interpolation.
+// The center sample is never replaced. Scratch planes are reused by stage.
+__device__ __forceinline__ float sqA(float t){return t*t;}
+__device__ __forceinline__ float estimateA(float u,float v,float a,float z){
+    float ratio=2*a/(1+u+v);
+    float ha=a+.5f*(u-v);
+    float pred=fabsf(ratio-1.f)<.75f && fmaxf(u,a)<60000?u*ratio:ha;
+    float lo=fminf(a,z),hi=fmaxf(a,z);
+    if(pred<lo||pred>hi){
+        float mix=fminf(1.f,2.f*fabsf(pred-u)/(1+u+fabsf(pred)));
+        pred+=mix*(fminf(hi,fmaxf(lo,pred))-pred);
     }
-    rb_put(scr, 2, ps, W, y0, y1, x, y, r0);
-    rb_put(scr, 3, ps, W, y0, y1, x, y, r1);
-    rb_put(scr, 4, ps, W, y0, y1, x, y, u0);
-    rb_put(scr, 5, ps, W, y0, y1, x, y, u1);
+    return pred;
 }
-
-__device__ __forceinline__ void rb_store_coef(float4 *scr, int ps, int W,
-                                              int y0, int y1, int x, int y,
-                                              float4 r0, float4 r1, float4 u0,
-                                              float4 u1) {
-    const float inv = 1.0f / RB_AREA;
-    RbCoef rc = rb_color_coef(f4mul(r0, inv), f4mul(r1, inv));
-    RbCoef bc = rb_color_coef(f4mul(u0, inv), f4mul(u1, inv));
-    rb_put(scr, 6, ps, W, y0, y1, x, y, make_float4(rc.a, rc.b, bc.a, bc.b));
-    rb_put(scr, 7, ps, W, y0, y1, x, y,
-           make_float4(rc.w0, rc.w1, rc.w, bc.w0));
-    rb_put(scr, 8, ps, W, y0, y1, x, y,
-           make_float4(bc.w1, bc.w, 0.0f, 0.0f));
+__device__ __forceinline__ float2 axisA(float *v,float *g,int d){
+    float a=estimateA(*v,v[-2*d],g[-d],g[d]);
+    float b=estimateA(*v,v[2*d],g[d],g[-d]);
+    float da=.5f+fabsf(v[0]-v[-2*d])+fabsf(g[-d]-g[-3*d]);
+    float db=.5f+fabsf(v[0]-v[2*d])+fabsf(g[d]-g[3*d]);
+    float ha=g[-d]+.5f*(*v-v[-2*d]),hb=g[d]+.5f*(*v-v[2*d]);
+    if(fabsf(ha-hb)<fabsf(a-b)){a=ha;b=hb;}
+    return make_float2((db*a+da*b)/(da+db)-*v,sqA(a-b));
 }
-
-// 垂直 9 点窗口合并 stats，每线程输出相邻两行系数。
-extern "C" __global__ void k_rcd_rb_coef(int W, int H, float4 *scr, int ps,
-                                         int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + (blockIdx.y * blockDim.y + threadIdx.y) * RB_PAIR;
-    if (x >= W || y >= y1) return;
-    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 a0 = z, b0 = z, c0 = z, d0 = z;
-    float4 a1 = z, b1 = z, c1 = z, d1 = z;
-    for (int j = 0; j < 2 * RB_RADIUS + RB_PAIR; ++j) {
-        int qy = y + j - RB_RADIUS;
-        float4 a = rb_get(scr, 2, ps, W, y0, y1, x, qy);
-        float4 b = rb_get(scr, 3, ps, W, y0, y1, x, qy);
-        float4 c = rb_get(scr, 4, ps, W, y0, y1, x, qy);
-        float4 d = rb_get(scr, 5, ps, W, y0, y1, x, qy);
-        if (j <= 2 * RB_RADIUS) {
-            a0 = f4add(a0, a);
-            b0 = f4add(b0, b);
-            c0 = f4add(c0, c);
-            d0 = f4add(d0, d);
-        }
-        if (j >= 1 && j <= 2 * RB_RADIUS + 1) {
-            a1 = f4add(a1, a);
-            b1 = f4add(b1, b);
-            c1 = f4add(c1, c);
-            d1 = f4add(d1, d);
-        }
+extern "C" __global__ void k_amaze_diff(BAYER_ARGS){
+    SITE;
+    if(c&1)return;
+    float *v=(c?b:r)+p;
+    float2 dh=axisA(v,g+p,1),dv=axisA(v,g+p,s);
+    int n=s*(h+8);
+    tmp[p]=dh.x;tmp[n+p]=dv.x;
+    tmp[2*n+p]=dh.y;tmp[3*n+p]=dv.y;
+}
+__device__ __forceinline__ float varA(float *v,int d){
+    return sqA(v[-2*d]-*v)+sqA(v[2*d]-*v)+sqA(v[-2*d]-v[2*d])+1.f;
+}
+extern "C" __global__ void k_amaze_select(BAYER_ARGS){
+    SITE;
+    int n=s*(h+8);
+    if(c&1){dir[p]=.5f;return;}
+    dir[p]=.5f;dir[n+p]=0;
+    if(x<2||y<2||x>=w-2||y>=h-2)return;
+    float vh=varA(tmp+p,1),vv=varA(tmp+n+p,s);
+    float a=vh/(vh+vv);
+    float eh=1,ev=1,ny=0;
+    for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+        if((i+j)&1)continue;
+        int q=p+j*s+i;
+        eh+=tmp[2*n+q];ev+=tmp[3*n+q];
+        ny+=(q==p?2.f:1.f)*(sqA(tmp[q]-tmp[n+q])-.5f*(sqA(g[q-1]-g[q+1])+sqA(g[q-s]-g[q+s])));
     }
-    rb_store_coef(scr, ps, W, y0, y1, x, y, a0, b0, c0, d0);
-    if (y + 1 < y1)
-        rb_store_coef(scr, ps, W, y0, y1, x, y + 1, a1, b1, c1, d1);
+    float z=eh/(eh+ev);
+    dir[p]=((a-.5f)*(z-.5f)<0 || fabsf(z-.5f)>fabsf(a-.5f))?z:a;
+    dir[n+p]=ny>0;
 }
-
-// 水平半径 4 平均系数，写回 STATS 平面（2..4）。
-extern "C" __global__ void k_rcd_rb_average(int W, int H, float4 *scr, int ps,
-                                            int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= y1) return;
-    float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 s1 = s0, s2 = s0;
-    for (int s = -RB_RADIUS; s <= RB_RADIUS; ++s) {
-        s0 = f4add(s0, rb_get(scr, 6, ps, W, y0, y1, x + s, y));
-        s1 = f4add(s1, rb_get(scr, 7, ps, W, y0, y1, x + s, y));
-        s2 = f4add(s2, rb_get(scr, 8, ps, W, y0, y1, x + s, y));
-    }
-    rb_put(scr, 2, ps, W, y0, y1, x, y, s0);
-    rb_put(scr, 3, ps, W, y0, y1, x, y, s1);
-    rb_put(scr, 4, ps, W, y0, y1, x, y, s2);
-}
-
-__device__ __forceinline__ void rb_store_tentative(
-    float4 *scr, int ps, int W, int y0, int y1, const float *gg, int PW, int H,
-    int x, int y, float4 a, float4 b, float4 c) {
-    if (y >= y1) return;
-    float g = rb_green(gg, PW, W, H, x, y);
-    rb_put(scr, 0, ps, W, y0, y1, x, y,
-           make_float4((a.x * g + a.y) / RB_AREA, (b.x * g + b.y) / b.z,
-                       (a.z * g + a.w) / RB_AREA, (b.w * g + c.x) / c.y));
-}
-
-// 垂直 13 点窗口合并平均系数，每线程输出相邻四行 tentative。
-extern "C" __global__ void k_rcd_rb_tentative(
-    const float *gg, int W, int H, int PW, float4 *scr, int ps, int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + (blockIdx.y * blockDim.y + threadIdx.y) * RB_RUN;
-    if (x >= W || y >= y1) return;
-    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 a0 = z, b0 = z, c0 = z;
-    float4 a1 = z, b1 = z, c1 = z;
-    float4 a2 = z, b2 = z, c2 = z;
-    float4 a3 = z, b3 = z, c3 = z;
-    for (int j = 0; j < 2 * RB_RADIUS + RB_RUN; ++j) {
-        int qy = y + j - RB_RADIUS;
-        float4 a = rb_get(scr, 2, ps, W, y0, y1, x, qy);
-        float4 b = rb_get(scr, 3, ps, W, y0, y1, x, qy);
-        float4 c = rb_get(scr, 4, ps, W, y0, y1, x, qy);
-        if (j >= 0 && j <= 2 * RB_RADIUS) {
-            a0 = f4add(a0, a);
-            b0 = f4add(b0, b);
-            c0 = f4add(c0, c);
-        }
-        if (j >= 1 && j <= 2 * RB_RADIUS + 1) {
-            a1 = f4add(a1, a);
-            b1 = f4add(b1, b);
-            c1 = f4add(c1, c);
-        }
-        if (j >= 2 && j <= 2 * RB_RADIUS + 2) {
-            a2 = f4add(a2, a);
-            b2 = f4add(b2, b);
-            c2 = f4add(c2, c);
-        }
-        if (j >= 3 && j <= 2 * RB_RADIUS + 3) {
-            a3 = f4add(a3, a);
-            b3 = f4add(b3, b);
-            c3 = f4add(c3, c);
-        }
-    }
-    rb_store_tentative(scr, ps, W, y0, y1, gg, PW, H, x, y, a0, b0, c0);
-    rb_store_tentative(scr, ps, W, y0, y1, gg, PW, H, x, y + 1, a1, b1, c1);
-    rb_store_tentative(scr, ps, W, y0, y1, gg, PW, H, x, y + 2, a2, b2, c2);
-    rb_store_tentative(scr, ps, W, y0, y1, gg, PW, H, x, y + 3, a3, b3, c3);
-}
-
-// 3x3 邻域实测色差残差；同时生成用于置信度平滑的临界图。
-extern "C" __global__ void k_rcd_rb_residual(
-    const float *rr, const float *gg, const float *bb, unsigned int filters,
-    int W, int H, int PW, float4 *scr, int ps, int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= y1) return;
-    float4 resid = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float bx = 0.0f, by = 0.0f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            int qx = x + dx, qy = y + dy;
-            int lx = rb_clampi(qx, 0, W - 1);
-            int ly = rb_clampi(qy, 0, H - 1);
-            int col = fc_of(filters, ly, lx);
-            if (col == 1) continue;
-            float k = (dx == 0 && dy == 0)
-                          ? 1.0f
-                          : ((dx == 0 || dy == 0) ? 0.5f : 0.25f);
-            float c = rb_pick(rr, bb, filters, PW, W, H, qx, qy);
-            float4 t = rb_get(scr, 0, ps, W, y0, y1, qx, qy);
-            float gq = rb_green(gg, PW, W, H, qx, qy);
-            if (col == 0) {
-                resid.x += k * (c - t.x);
-                resid.y += k * (c - t.y);
-                bx += k * (c - gq);
-            } else {
-                resid.z += k * (c - t.z);
-                resid.w += k * (c - t.w);
-                by += k * (c - gq);
+extern "C" __global__ void k_amaze_nyquist(BAYER_ARGS){
+    SITE;
+    int n=s*(h+8);
+    if(c&1)return;
+    float t=dir[p];
+    if(x>=4&&y>=4&&x<w-4&&y<h-4){
+        t=preferAxis(dir+p,s);
+        int hits=0;
+        for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++)
+            if(abs(i)+abs(j)<=2&&!((i+j)&1))hits+=int(dir[n+p+j*s+i]);
+        if(hits>=5 && x>=7&&y>=7&&x<w-7&&y<h-7){
+            float sh=0,sv=0,hh=0,vv=0,count=0;
+            for(int j=-6;j<=6;j+=2)for(int i=-6;i<=6;i+=2){
+                int q=p+j*s+i;
+                if(!dir[n+q])continue;
+                float u=(c?b:r)[q],dh=u-.5f*(g[q-1]+g[q+1]),dv=u-.5f*(g[q-s]+g[q+s]);
+                sh+=dh;sv+=dv;hh+=dh*dh;vv+=dv*dv;count++;
+            }
+            if(count>=3){
+                float hvar=1+fabsf(count*hh-sh*sh),vvar=1+fabsf(count*vv-sv*sv);
+                t=hvar/(hvar+vvar);
             }
         }
     }
-    float4 t0 = rb_get(scr, 0, ps, W, y0, y1, x, y);
-    float g = rb_green(gg, PW, W, H, x, y);
-    rb_put(scr, 1, ps, W, y0, y1, x, y,
-           make_float4(t0.x + resid.x, t0.y + resid.y, t0.z + resid.z,
-                       t0.w + resid.w));
-    rb_put(scr, 9, ps, W, y0, y1, x, y,
-           make_float4(t0.x - g - bx, t0.y - g - bx, t0.z - g - by,
-                       t0.w - g - by));
+    tmp[2*n+p]=t;
 }
-
-__device__ __forceinline__ float4 rb_color_crit(const float4 *scr, int ps,
-                                                int W, int y0, int y1, int x,
-                                                int y) {
-    float4 d = rb_get(scr, 9, ps, W, y0, y1, x, y);
-    float4 xp = rb_get(scr, 9, ps, W, y0, y1, x + 1, y);
-    float4 xm = rb_get(scr, 9, ps, W, y0, y1, x - 1, y);
-    float4 yp = rb_get(scr, 9, ps, W, y0, y1, x, y + 1);
-    float4 ym = rb_get(scr, 9, ps, W, y0, y1, x, y - 1);
-    float gx0 = fabsf(xp.x - xm.x), gx1 = fabsf(xp.y - xm.y);
-    float gx2 = fabsf(xp.z - xm.z), gx3 = fabsf(xp.w - xm.w);
-    float gy0 = fabsf(yp.x - ym.x), gy1 = fabsf(yp.y - ym.y);
-    float gy2 = fabsf(yp.z - ym.z), gy3 = fabsf(yp.w - ym.w);
-    return make_float4(d.x * d.x * (gx0 + gy0) * 0.5f,
-                       d.y * d.y * (gx1 + gy1) * 0.5f,
-                       d.z * d.z * (gx2 + gy2) * 0.5f,
-                       d.w * d.w * (gx3 + gy3) * 0.5f);
-}
-
-// 水平高斯平滑临界图（sigma 1.5，半径 5），写入 plane 6。
-extern "C" __global__ void k_rcd_rb_smooth(int W, int H, float4 *scr, int ps,
-                                           int y0, int y1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= y1) return;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = -5; s <= 5; ++s) {
-        float k = kRbGauss[s + 5];
-        float4 c = rb_color_crit(scr, ps, W, y0, y1, x + s, y);
-        acc.x += k * c.x;
-        acc.y += k * c.y;
-        acc.z += k * c.z;
-        acc.w += k * c.w;
-    }
-    acc.x *= 1.0f / kRbGaussTotal;
-    acc.y *= 1.0f / kRbGaussTotal;
-    acc.z *= 1.0f / kRbGaussTotal;
-    acc.w *= 1.0f / kRbGaussTotal;
-    rb_put(scr, 6, ps, W, y0, y1, x, y, acc);
-}
-
-__device__ __forceinline__ void rb_finish(float *rr, float *bb,
-                                          unsigned int filters, int W, int H,
-                                          int PW, float4 *scr, int ps, int y0,
-                                          int y1, int x, int y, float4 acc) {
-    float4 wt = make_float4(
-        1.0f / (acc.x * (1.0f / kRbGaussTotal) + RB_TINY),
-        1.0f / (acc.y * (1.0f / kRbGaussTotal) + RB_TINY),
-        1.0f / (acc.z * (1.0f / kRbGaussTotal) + RB_TINY),
-        1.0f / (acc.w * (1.0f / kRbGaussTotal) + RB_TINY));
-    float4 rf = rb_get(scr, 1, ps, W, y0, y1, x, y);
-    float r = (rf.x * wt.x + rf.y * wt.y) / (wt.x + wt.y);
-    float b = (rf.z * wt.z + rf.w * wt.w) / (wt.z + wt.w);
-    int c = fc_of(filters, y, x);
-    if (c == 0)
-        r = rb_pick(rr, bb, filters, PW, W, H, x, y);
-    else if (c == 2)
-        b = rb_pick(rr, bb, filters, PW, W, H, x, y);
-    size_t p = (size_t)(y + 4) * PW + (x + 4);
-    rr[p] = fmaxf(r, 0.0f) * 65535.0f;
-    bb[p] = fmaxf(b, 0.0f) * 65535.0f;
-}
-
-// 垂直高斯平滑后合成 R/B，每线程输出相邻四行，只写 core 行。
-extern "C" __global__ void k_rcd_rb_out(
-    float *rr, float *gg, float *bb, unsigned int filters, int W, int H,
-    int PW, float4 *scr, int ps, int y0, int y1, int core0, int core1) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int batch = y0 + (blockIdx.y * blockDim.y + threadIdx.y) * RB_RUN;
-    if (x >= W || batch >= y1) return;
-    float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 a1 = a0, a2 = a0, a3 = a0;
-    for (int j = 0; j < 2 * 5 + RB_RUN; ++j) {
-        float4 c = rb_get(scr, 6, ps, W, y0, y1, x, batch + j - 5);
-        if (j >= 0 && j <= 10) {
-            float k = kRbGauss[j - 5];
-            a0.x += k * c.x;
-            a0.y += k * c.y;
-            a0.z += k * c.z;
-            a0.w += k * c.w;
+extern "C" __global__ void k_amaze_green(BAYER_ARGS){
+    SITE;
+    int n=s*(h+8);
+    if(c&1){
+        if(x&&y&&x<w-1&&y<h-1){
+            float *u=tmp+2*n+p;
+            dir[p]=1-.25f*(u[-1]+u[1]+u[-s]+u[s]);
         }
-        if (j >= 1 && j <= 11) {
-            float k = kRbGauss[j - 6];
-            a1.x += k * c.x;
-            a1.y += k * c.y;
-            a1.z += k * c.z;
-            a1.w += k * c.w;
+        return;
+    }
+    float t=tmp[2*n+p];
+    if(dir[n+p] && x>=4&&y>=4&&x<w-4&&y<h-4){
+        float vh=1,vv=1;
+        for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++){
+            if((i+j)&1)continue;
+            int q=p+j*s+i;
+            float a=tmp[2*n+q],gg=(c==0?r:b)[q]+tmp[q]+a*(tmp[n+q]-tmp[q]);
+            vh+=sqA(gg-.5f*(g[q+1]+g[q-1]));vv+=sqA(gg-.5f*(g[q+s]+g[q-s]));
         }
-        if (j >= 2 && j <= 12) {
-            float k = kRbGauss[j - 7];
-            a2.x += k * c.x;
-            a2.y += k * c.y;
-            a2.z += k * c.z;
-            a2.w += k * c.w;
-        }
-        if (j >= 3 && j <= 13) {
-            float k = kRbGauss[j - 8];
-            a3.x += k * c.x;
-            a3.y += k * c.y;
-            a3.z += k * c.z;
-            a3.w += k * c.w;
-        }
+        t=vh/(vh+vv);
     }
-    int p0 = batch;
-    if (p0 >= core0 && p0 < core1)
-        rb_finish(rr, bb, filters, W, H, PW, scr, ps, y0, y1, x, p0, a0);
-    if (p0 + 1 >= core0 && p0 + 1 < core1)
-        rb_finish(rr, bb, filters, W, H, PW, scr, ps, y0, y1, x, p0 + 1, a1);
-    if (p0 + 2 >= core0 && p0 + 2 < core1)
-        rb_finish(rr, bb, filters, W, H, PW, scr, ps, y0, y1, x, p0 + 2, a2);
-    if (p0 + 3 >= core0 && p0 + 3 < core1)
-        rb_finish(rr, bb, filters, W, H, PW, scr, ps, y0, y1, x, p0 + 3, a3);
+    float *v=(c==0?r:b)+p;
+    g[p]=textureGreen(*v+tmp[p]+t*(tmp[n+p]-tmp[p]),v,g+p,s);
 }
-
-// =====================================================================
-// 色度净化（高 ISO 彩色脏点抑制）
-// 半分辨率 + sqrt 感知空间，只平滑 Cb/Cr，亮度 Y 逐像素保留，
-// 与 CPU CleanChromaHalf 同算法。中间值用 16-bit 存，量化系数 256。
-// =====================================================================
-__device__ __forceinline__ float chr_f(unsigned short v) {
-    return (float)v * (1.0f / 256.0f);
+__device__ __forceinline__ float diagA(const float *v,const float *g,int d,float &ws){
+    float a=v[d]-g[d],z=v[3*d]-g[3*d],q=v[-d]-g[-d];
+    float wt=1.f/(1+fabsf(a-z)+fabsf(a-q)+fabsf(g[d]-g[-d]));
+    ws+=wt;return wt*(1.325f*a-.175f*z-.15f*q);
 }
-__device__ __forceinline__ unsigned short chr_q(float v) {
-    int q = (int)(v * 256.0f + 0.5f);
-    return (unsigned short)(q < 0 ? 0 : (q > 65535 ? 65535 : q));
+extern "C" __global__ void k_amaze_rb(BAYER_ARGS){
+    SITE;
+    if(c&1)return;
+    float *v=(c==0?b:r)+p,ws=0;
+    float d=diagA(v,g+p,s+1,ws);
+    d+=diagA(v,g+p,-s-1,ws);d+=diagA(v,g+p,s-1,ws);d+=diagA(v,g+p,1-s,ws);
+    *v=g[p]+d/ws;
 }
-
-// 2x2 平均 + sqrt 编码 + RGB -> YCbCr
-extern "C" __global__ void k_chroma_down(const unsigned short *r,
-                                         const unsigned short *g,
-                                         const unsigned short *b, int W, int H,
-                                         int HW, int HH, unsigned short *oY,
-                                         unsigned short *oCb,
-                                         unsigned short *oCr) {
-    int hx = blockIdx.x * blockDim.x + threadIdx.x;
-    int hy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (hx >= HW || hy >= HH) return;
-    int x0 = hx * 2, x1 = min(x0 + 2, W);
-    int y0 = hy * 2, y1 = min(y0 + 2, H);
-    float sr = 0.f, sg = 0.f, sb = 0.f;
-    int n = 0;
-    for (int y = y0; y < y1; ++y) {
-        int row = y * W;
-        for (int x = x0; x < x1; ++x, ++n) {
-            sr += (float)r[row + x];
-            sg += (float)g[row + x];
-            sb += (float)b[row + x];
-        }
-    }
-    if (!n) return;
-    const float inv65535 = 1.0f / 65535.0f;
-    float rr = sqrtf(sr / (float)n * inv65535) * 255.0f;
-    float gg = sqrtf(sg / (float)n * inv65535) * 255.0f;
-    float bb = sqrtf(sb / (float)n * inv65535) * 255.0f;
-    size_t i = (size_t)hy * HW + hx;
-    oY[i] = chr_q(0.299f * rr + 0.587f * gg + 0.114f * bb);
-    oCb[i] = chr_q(-0.168736f * rr - 0.331264f * gg + 0.5f * bb + 128.0f);
-    oCr[i] = chr_q(0.5f * rr - 0.418688f * gg - 0.081312f * bb + 128.0f);
-}
-
-// 水平亮度引导双边
-extern "C" __global__ void k_chroma_h(const unsigned short *Y,
-                                      const unsigned short *Cb,
-                                      const unsigned short *Cr, int HW, int HH,
-                                      int R, float ss, float inv2y,
-                                      float inv2c, unsigned short *oTb,
-                                      unsigned short *oTr) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= HW || y >= HH) return;
-    size_t i = (size_t)y * HW + x;
-    float yi = chr_f(Y[i]), cbi = chr_f(Cb[i]), cri = chr_f(Cr[i]);
-    float sw = 0.f, sb = 0.f, sr = 0.f;
-    int x0 = max(0, x - R), x1 = min(HW - 1, x + R);
-    for (int xx = x0; xx <= x1; ++xx) {
-        int d = xx - x;
-        size_t j = (size_t)y * HW + xx;
-        float yj = chr_f(Y[j]), cbj = chr_f(Cb[j]), crj = chr_f(Cr[j]);
-        float dy = yj - yi, db = cbj - cbi, dr = crj - cri;
-        float e = (float)(d * d) / (2.0f * ss * ss) +
-                  dy * dy * inv2y + (db * db + dr * dr) * inv2c;
-        float wgt = __expf(-e);
-        sw += wgt;
-        sb += wgt * cbj;
-        sr += wgt * crj;
-    }
-    oTb[i] = chr_q(sb / sw);
-    oTr[i] = chr_q(sr / sw);
-}
-
-// 垂直亮度引导双边
-extern "C" __global__ void k_chroma_v(const unsigned short *Y,
-                                      const unsigned short *Tb,
-                                      const unsigned short *Tr, int HW, int HH,
-                                      int R, float ss, float inv2y,
-                                      float inv2c, unsigned short *oCb,
-                                      unsigned short *oCr) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= HW || y >= HH) return;
-    size_t i = (size_t)y * HW + x;
-    float yi = chr_f(Y[i]), cbi = chr_f(Tb[i]), cri = chr_f(Tr[i]);
-    float sw = 0.f, sb = 0.f, sr = 0.f;
-    int y0 = max(0, y - R), y1 = min(HH - 1, y + R);
-    for (int yy = y0; yy <= y1; ++yy) {
-        int d = yy - y;
-        size_t j = (size_t)yy * HW + x;
-        float yj = chr_f(Y[j]), cbj = chr_f(Tb[j]), crj = chr_f(Tr[j]);
-        float dy = yj - yi, db = cbj - cbi, dr = crj - cri;
-        float e = (float)(d * d) / (2.0f * ss * ss) +
-                  dy * dy * inv2y + (db * db + dr * dr) * inv2c;
-        float wgt = __expf(-e);
-        sw += wgt;
-        sb += wgt * cbj;
-        sr += wgt * crj;
-    }
-    oCb[i] = chr_q(sb / sw);
-    oCr[i] = chr_q(sr / sw);
-}
-
-// 双线性上采样色度，亮度 Y 用全分辨率逐像素值，重建 RGB
-extern "C" __global__ void k_chroma_up(const unsigned short *Cb,
-                                       const unsigned short *Cr, int HW, int HH,
-                                       int W, int H, unsigned short *r,
-                                       unsigned short *g,
-                                       unsigned short *b) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-
-    float fx = ((float)x - 0.5f) * 0.5f;
-    int hx0 = (int)floorf(fx);
-    float ax = fx - (float)hx0;
-    if (hx0 < 0) {
-        hx0 = 0;
-        ax = 0.0f;
-    }
-    if (hx0 > HW - 1) {
-        hx0 = HW - 1;
-        ax = 0.0f;
-    }
-    int hx1 = min(hx0 + 1, HW - 1);
-
-    float fy = ((float)y - 0.5f) * 0.5f;
-    int hy0 = (int)floorf(fy);
-    float ay = fy - (float)hy0;
-    if (hy0 < 0) {
-        hy0 = 0;
-        ay = 0.0f;
-    }
-    if (hy0 > HH - 1) {
-        hy0 = HH - 1;
-        ay = 0.0f;
-    }
-    int hy1 = min(hy0 + 1, HH - 1);
-
-    size_t i00 = (size_t)hy0 * HW + hx0;
-    size_t i10 = (size_t)hy0 * HW + hx1;
-    size_t i01 = (size_t)hy1 * HW + hx0;
-    size_t i11 = (size_t)hy1 * HW + hx1;
-    float cbTop = chr_f(Cb[i00]) + (chr_f(Cb[i10]) - chr_f(Cb[i00])) * ax;
-    float cbBot = chr_f(Cb[i01]) + (chr_f(Cb[i11]) - chr_f(Cb[i01])) * ax;
-    float crTop = chr_f(Cr[i00]) + (chr_f(Cr[i10]) - chr_f(Cr[i00])) * ax;
-    float crBot = chr_f(Cr[i01]) + (chr_f(Cr[i11]) - chr_f(Cr[i01])) * ax;
-    float cb = cbTop + (cbBot - cbTop) * ay;
-    float cr = crTop + (crBot - crTop) * ay;
-
-    size_t i = (size_t)y * W + x;
-    const float inv65535 = 1.0f / 65535.0f;
-    float rr = sqrtf((float)r[i] * inv65535) * 255.0f;
-    float gg = sqrtf((float)g[i] * inv65535) * 255.0f;
-    float bb = sqrtf((float)b[i] * inv65535) * 255.0f;
-    float yy = 0.299f * rr + 0.587f * gg + 0.114f * bb;
-    float nr = yy + 1.402f * (cr - 128.0f);
-    float ng = yy - 0.344136f * (cb - 128.0f) - 0.714136f * (cr - 128.0f);
-    float nb = yy + 1.772f * (cb - 128.0f);
-
-    float cr8 = nr < 0.0f ? 0.0f : (nr > 255.0f ? 255.0f : nr);
-    float cg8 = ng < 0.0f ? 0.0f : (ng > 255.0f ? 255.0f : ng);
-    float cb8 = nb < 0.0f ? 0.0f : (nb > 255.0f ? 255.0f : nb);
-    r[i] = (unsigned short)clip16((int)(cr8 * cr8 * (65535.0f / 65025.0f) + 0.5f));
-    g[i] = (unsigned short)clip16((int)(cg8 * cg8 * (65535.0f / 65025.0f) + 0.5f));
-    b[i] = (unsigned short)clip16((int)(cb8 * cb8 * (65535.0f / 65025.0f) + 0.5f));
-}
-
-// --------------------------------------------------- tone mapping histogram
-extern "C" __global__ void k_tone(const unsigned short *r,
-                                  const unsigned short *g,
-                                  const unsigned short *b, int W, int H,
-                                  unsigned int *hist) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    if (x & 1) return;
-    if (y & 1) return;
-    int i = y * W + x;
-    unsigned int v = r[i];
-    if (g[i] > v) v = g[i];
-    if (b[i] > v) v = b[i];
-    atomicAdd(hist + v, 1u);
-}
+#undef SITE
+#undef BAYER_ARGS
 
 // --------------------------------------- LUT + dither + flip -> BGRA + hist
 // 三角抖动（TPDF）：每像素、每通道独立，峰峰值 ±0.5 LSB。
@@ -1978,8 +1249,10 @@ __device__ __forceinline__ void agxHsvToRgb(float h, float s, float v, float &r,
     else { r = v; g = p; b = q; }
 }
 
-// AgX Base Rec.2020，与 CPU AgxMapPixel 完全相同的 float 运算顺序。
-__device__ __forceinline__ void agxMapPixel(int r16, int g16, int b16,
+__device__ __forceinline__ int sceneIndex(float v){
+    return int(fminf(69631.f,fmaxf(0.f,fminf(v,1.f)*65535.f+fmaxf(0.f,v-1.f)*1024.f))+.5f);
+}
+__device__ __forceinline__ void agxMapPixel(float r16,float g16,float b16,
                                             unsigned long long h,
                                             const float *yLut,
                                             const unsigned short *oetf, int &rr,
@@ -2003,18 +1276,16 @@ __device__ __forceinline__ void agxMapPixel(int r16, int g16, int b16,
     float ir = inset[0][0] * R + inset[0][1] * G + inset[0][2] * B;
     float ig = inset[1][0] * R + inset[1][1] * G + inset[1][2] * B;
     float ib = inset[2][0] * R + inset[2][1] * G + inset[2][2] * B;
-    ir = agxClamp01(ir);
-    ig = agxClamp01(ig);
-    ib = agxClamp01(ib);
+    float mn=fminf(ir,fminf(ig,ib));
+    if(mn<0){
+        float l=fmaxf(0.f,.2627f*r+.678f*g+.0593f*b);
+        float k=l/(l-mn);
+        ir=l+(ir-l)*k; ig=l+(ig-l)*k; ib=l+(ib-l)*k;
+    }
     float hPre, sPre, vPre;
     agxRgbToHsv(ir, ig, ib, hPre, sPre, vPre);
 
-    int i0 = (int)(ir * 65535.0f + 0.5f);
-    int i1 = (int)(ig * 65535.0f + 0.5f);
-    int i2 = (int)(ib * 65535.0f + 0.5f);
-    i0 = i0 < 0 ? 0 : (i0 > 65535 ? 65535 : i0);
-    i1 = i1 < 0 ? 0 : (i1 > 65535 ? 65535 : i1);
-    i2 = i2 < 0 ? 0 : (i2 > 65535 ? 65535 : i2);
+    int i0=sceneIndex(ir),i1=sceneIndex(ig),i2=sceneIndex(ib);
     float y0 = yLut[i0], y1 = yLut[i1], y2 = yLut[i2];
 
     float hPost, sPost, vPost;
@@ -2062,31 +1333,6 @@ __device__ __forceinline__ void agxMapPixel(int r16, int g16, int b16,
     bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
 }
 
-// 与 CPU SharpenBgra 完全相同的 3x3 高通 + 阈值 + 百分比缩放。
-extern "C" __global__ void k_sharpen(unsigned char *bgra, const unsigned char *lum,
-                                     int W, int H, int amt, int th) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 1 || x >= W - 1 || y < 1 || y >= H - 1) return;
-    int i = y * W + x;
-    int hp = 4 * (int)lum[i] - (int)lum[i - W] - (int)lum[i + W] -
-             (int)lum[i - 1] - (int)lum[i + 1];
-    int edge=abs((int)lum[i-1]-lum[i+1])+abs((int)lum[i-W]-lum[i+W]);
-    th=th-edge>3?th-edge:3;
-    if (hp > th)
-        hp -= th;
-    else if (hp < -th)
-        hp += th;
-    else
-        return;
-    int d = (hp * amt + (hp > 0 ? 200 : -200)) / 400;
-    if (!d) return;
-    unsigned char *p = bgra + (size_t)i * 4;
-    int b = (int)p[0] + d, g = (int)p[1] + d, r = (int)p[2] + d;
-    p[0] = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b));
-    p[1] = (unsigned char)(g < 0 ? 0 : (g > 255 ? 255 : g));
-    p[2] = (unsigned char)(r < 0 ? 0 : (r > 255 ? 255 : r));
-}
 
 extern "C" __global__ void k_hist(const unsigned char *bgra, int W, int H,
                                   unsigned int *ghist) {
@@ -2110,9 +1356,9 @@ extern "C" __global__ void k_hist(const unsigned char *bgra, int W, int H,
 
 // AgX 前场景线性亮度直方图：与 CPU ComputeSceneHistogram 使用同一 stride-4
 // 采样网格和同一整数 Rec.709 公式，保证 CPU/GPU 得到相同的中位数 bin。
-extern "C" __global__ void k_scene_hist(const unsigned short *r,
-                                        const unsigned short *g,
-                                        const unsigned short *b, int W, int H,
+extern "C" __global__ void k_scene_hist(const float *r,
+                                        const float *g,
+                                        const float *b, int W, int H,
                                         unsigned int *ghist) {
     __shared__ unsigned int sh[256];
     for (int t = threadIdx.x; t < 256; t += blockDim.x) sh[t] = 0u;
@@ -2125,22 +1371,20 @@ extern "C" __global__ void k_scene_hist(const unsigned short *r,
         int sx = (idx % SW) << 2;
         int sy = (idx / SW) << 2;
         int si = sy * W + sx;
-        unsigned int lum = ((unsigned int)r[si] * 17216u +
-                            (unsigned int)g[si] * 44433u +
-                            (unsigned int)b[si] * 3887u) >> 16;
+        unsigned lum=clip16(int(r[si]*.2627f+g[si]*.678f+b[si]*.0593f+.5f));
         atomicAdd(&sh[lum >> 8], 1u);
     }
     __syncthreads();
     for (int t = threadIdx.x; t < 256; t += blockDim.x) atomicAdd(&ghist[t], sh[t]);
 }
 
-extern "C" __global__ void k_display(const unsigned short *r,
-                                     const unsigned short *g,
-                                     const unsigned short *b, int W, int H,
+extern "C" __global__ void k_display(const float *r,
+                                     const float *g,
+                                     const float *b, int W, int H,
                                      const unsigned short *lut, int tone,
                                      const float *yLut,
                                      const unsigned short *oetf, int flip,
-                                     unsigned char *out, int OW, int OH, unsigned char* lum) {
+                                     unsigned char *out, int OW, int OH) {
     int total = OW * OH;
     int stride = gridDim.x * blockDim.x;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -2161,12 +1405,12 @@ extern "C" __global__ void k_display(const unsigned short *r,
         unsigned long long h = ditherHash(ox, oy);
         int rr, gg, bb;
         if (tone == 1) {
-            agxMapPixel((int)r[si], (int)g[si], (int)b[si], h, yLut, oetf, rr,
+            agxMapPixel(r[si],g[si],b[si], h, yLut, oetf, rr,
                         gg, bb);
         } else {
-            rr = ((int)lut[r[si]] + triDither(h, 0)) >> 6;
-            gg = ((int)lut[g[si]] + triDither(h, 12)) >> 6;
-            bb = ((int)lut[b[si]] + triDither(h, 24)) >> 6;
+            rr = ((int)lut[clip16(int(r[si]))] + triDither(h, 0)) >> 6;
+            gg = ((int)lut[clip16(int(g[si]))] + triDither(h, 12)) >> 6;
+            bb = ((int)lut[clip16(int(b[si]))] + triDither(h, 24)) >> 6;
             rr = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
             gg = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
             bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
@@ -2176,7 +1420,6 @@ extern "C" __global__ void k_display(const unsigned short *r,
         out[oi * 4 + 1] = (unsigned char)gg;
         out[oi * 4 + 2] = (unsigned char)rr;
         out[oi * 4 + 3] = 255;
-        if(lum)lum[oi]=(unsigned char)((rr*77+gg*150+bb*29)>>8);
     }
 }
 
@@ -2210,7 +1453,7 @@ extern "C" __global__ void k_xt_green(const unsigned short* raw,int w,int h,Mosa
 extern "C" __global__ void k_xt_rgb(const unsigned short* raw,const unsigned short* green,
         int w,int h,Mosaic6 m,int clip,float p0,float p1,float p2,
         float a,float b,float c,float d,float e,float f,float g,float h1,float j,
-        unsigned short* rr,unsigned short* gg,unsigned short* bb){
+        float* rr,float* gg,float* bb){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x, own=phase6(m,x,y),G=green[i];
@@ -2227,7 +1470,7 @@ extern "C" __global__ void k_xt_rgb(const unsigned short* raw,const unsigned sho
     int R=own==0?raw[i]:clip16(int(G+(wt[0]?diff[0]/wt[0]:0)+.5f));
     int B=own==2?raw[i]:clip16(int(G+(wt[2]?diff[2]/wt[2]:0)+.5f));
     blend_rgb(clip,p0,p1,p2,R,G,B);
-    rr[i]=clip16(int(a*R+b*G+c*B));gg[i]=clip16(int(d*R+e*G+f*B));bb[i]=clip16(int(g*R+h1*G+j*B));
+    rr[i]=a*R+b*G+c*B;gg[i]=d*R+e*G+f*B;bb[i]=g*R+h1*G+j*B;
 }
 extern "C" __global__ void k_rgba(const unsigned int* src,unsigned int* dst,int w,int h){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
@@ -2236,14 +1479,14 @@ extern "C" __global__ void k_rgba(const unsigned int* src,unsigned int* dst,int 
     dst[i]=(v&0xff00ff00u)|((v&255u)<<16)|((v>>16)&255u);
 }
 
-__device__ void correctDcp(unsigned short &r,unsigned short &g,unsigned short &b,
+__device__ void correctDcp(float &r,float &g,float &b,
                 const float* table,int hues,int sats){
     // Linear Rec.2020 -> ProPhoto RGB, hue in turns.
     float a=.83518868f*r+.04882602f*g+.11598230f*b;
     float c=.05401351f*r+.92892942f*g+.01705908f*b;
     float d=fmaxf(0.f,-.00234574f*r+.03631857f*g+.96602617f*b);
     float h,s,v;
-    agxRgbToHsv(a,c,d,h,s,v);
+    agxRgbToHsv(fmaxf(0.f,a),fmaxf(0.f,c),d,h,s,v);
     if(v<=0.f || s<1e-5f)return;
     float x=(h-floorf(h))*hues,y=fminf(1.f,s)*(sats-1);
     int x0=int(x)%hues,x1=(x0+1)%hues,y0=int(y);
@@ -2260,21 +1503,14 @@ __device__ void correctDcp(unsigned short &r,unsigned short &g,unsigned short &b
     s=fminf(1.f,fmaxf(0.f,s*vals[1]));
     v=fmaxf(0.f,v*vals[2]);
     agxHsvToRgb(h,s,v,a,c,d);
-    r=(unsigned short)fminf(65535.f,fmaxf(0.f,1.20065165f*a-.05751195f*c-.14313612f*d+.5f));
-    g=(unsigned short)fminf(65535.f,fmaxf(0.f,-.06991487f*a+1.08060077f*c-.01068829f*d+.5f));
-    b=(unsigned short)fminf(65535.f,fmaxf(0.f,.00554397f*a-.04076575f*c+1.03522291f*d+.5f));
+    r=1.20065165f*a-.05751195f*c-.14313612f*d;
+    g=-.06991487f*a+1.08060077f*c-.01068829f*d;
+    b=.00554397f*a-.04076575f*c+1.03522291f*d;
 }
-extern "C" __global__ void k_dcp(unsigned short*r,unsigned short*g,unsigned short*b,int w,int h,
+extern "C" __global__ void k_dcp(float*r,float*g,float*b,int w,int h,
                                    const float* table,int hues,int sats){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x;
     correctDcp(r[i],g[i],b[i],table,hues,sats);
-}
-
-extern "C" __global__ void k_sample_cfa(const unsigned short* raw,int w,int h,unsigned filters,unsigned* bins){
-    int x=2+8*(blockIdx.x*blockDim.x+threadIdx.x),y=1+11*(blockIdx.y*blockDim.y+threadIdx.y);
-    if(x>=w-3||y>=h-2||!(fc_of(filters,y,x)&1)||!(fc_of(filters,y,x+2)&1))return;
-    int d=abs(int(raw[y*w+x+2])-int(raw[y*w+x]));
-    atomicAdd(bins+(d>1023?1023:d),1u);
 }
