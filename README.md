@@ -59,3 +59,9 @@ sh build.sh
 RawLens 自有代码采用 [GNU GPL v3.0](LICENSE)（GPL-3.0-only）。欢迎通过 [Issues](https://github.com/9v7dvs8mp4-a11y/RawLens/issues) 反馈问题，请附上机型、RAW 格式、显卡、驱动版本和复现步骤。
 
 **小红书号 4144059530**
+
+## 可以请作者喝杯咖啡
+
+<p align="center">
+  <img src="docs/coffee.jpg" alt="微信收款码" width="280">
+</p>
