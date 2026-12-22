@@ -149,7 +149,7 @@ struct MenuTest {
         a.Execute(App::RESET);
         Config reset;reset.Load(a.configPath_);
         if(reset.keepKey!='Q'||!reset.autoHardware||!reset.icc||!reset.histogram||reset.tone!=1||
-            reset.colorMode!=0||reset.demosaicQuality!=11||
+            reset.colorMode!=0||!reset.sharpen||reset.demosaicQuality!=11||
             reset.dcp||reset.crx||reset.xtrans||a.lockedGain_||a.CurrentPath()!=path)return 15;
         TagStore tags;tags.Load(a.tagPath_);
         auto t=tags.Get(path);

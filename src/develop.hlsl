@@ -5,7 +5,7 @@ cbuffer Frame : register(b0) {
     uint4 black;
     float4 wb;
     float4 r0,r1,r2;
-    uint nh,ns,pad2,xt;
+    uint nh,ns,sharp,xt;
     uint4 phases[9];
     float white,clipValue; uint fixedWhite;float floorG;
     uint2 cropOrigin;uint2 reserved;
@@ -194,6 +194,10 @@ void Display(uint3 id:SV_DispatchThreadID){
     float3 noise=(float3(a&31)-float3((a>>5)&31))/64.;
     target[id.xy]=float4(floor(e/64.+noise)/255.,1);
 }
+int luma(int2 p){
+    int3 c=(int3)round(plane[p].rgb*255);
+    return (77*c.r+150*c.g+29*c.b)>>8;
+}
 [numthreads(16,16,1)]
 void Finish(uint3 id:SV_DispatchThreadID,uint tid:SV_GroupIndex){
     [unroll]for(uint j=tid;j<1024;j+=256)localHist[j]=0;
@@ -201,6 +205,14 @@ void Finish(uint3 id:SV_DispatchThreadID,uint tid:SV_GroupIndex){
     int2 p=id.xy,size=(flip&4)?int2(h,w):int2(w,h);
     if(all(p<size)){
         int3 c=(int3)round(plane[p].rgb*255);
+        int amt=sharp&255,th=sharp>>8;
+        if(amt && all(p>0) && all(p<size-1)){
+            int2 x=int2(1,0),y=int2(0,1);
+            int hp=4*luma(p)-luma(p-x)-luma(p+x)-luma(p-y)-luma(p+y);
+            th=max(3,th-abs(luma(p-x)-luma(p+x))-abs(luma(p-y)-luma(p+y)));
+            hp=hp>th?hp-th:hp< -th?hp+th:0;
+            c=clamp(c+(hp*amt+(hp>0?200:-200))/400,0,255);
+        }
         target[p]=float4(c/255.,1);
         InterlockedAdd(localHist[c.r],1);
         InterlockedAdd(localHist[256+c.g],1);

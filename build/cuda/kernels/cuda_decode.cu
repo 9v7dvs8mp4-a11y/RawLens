@@ -79,6 +79,81 @@ extern "C" __global__ void k_scale(unsigned short *bayer, int W, int H,
     bayer[i] = (unsigned short)clip16((int)((float)bayer[i] * sm));
 }
 
+// ---------------------------------------------------- CFA structural pre-filter
+// 去马赛克之前的 CFA 结构自适应降噪：每个位点用上下左右 4 个同色邻点
+// （间隔 2 的 Bayer 同色网格）做加权平均。权重的差值尺度取该通道的噪声
+// 估计 sig，邻域差值在噪声带内（真实平坦区）时近似等权平均，噪声方差
+// 明显下降；差值超出噪声（真实纹理/边缘）时权重迅速衰减，并用 5 点散布
+// 门控整体混合量，避免让去马赛克看到被抹平的细节。只作用于解码输入，
+// 不是显示层的降噪/模糊。
+extern "C" __global__ void k_cfa(const unsigned short *src,
+                                 unsigned short *dst, int W, int H,
+                                 unsigned int filters, float sigR, float sigG,
+                                 float sigB, float alpha) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int p = y * W + x;
+    float v0 = (float)src[p];
+    // 所有跳过滤波的位点都必须把源样本原样写到目标。读写分离后目标缓冲
+    // 在未写入处是未初始化数据，直接 return 会让图像边界和饱和邻域变成
+    // 随机花屏（原地滤波时缓冲区本来就是原值，才没有暴露）。
+    if (x < 2 || x >= W - 2 || y < 2 || y >= H - 2) {
+        dst[p] = src[p];
+        return;
+    }
+    int c = fc_of(filters, y, x);
+    float sig = c == 0 ? sigR : (c == 2 ? sigB : sigG);
+    // 饱和像素及其邻域不参与：高光混合依赖 R/G/B 的通道比例，改动单通道
+    // 会在镜面高光上产生品红/绿色边。先看 8 个紧邻样本，再看 4 个同色邻点。
+    if (v0 >= 65000.0f) {
+        dst[p] = src[p];
+        return;
+    }
+    {
+        int hot = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const unsigned short *r = src + p + dy * W;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx | dy) hot += (r[dx] >= 65000);
+            }
+        }
+        if (hot) {
+            dst[p] = src[p];
+            return;
+        }
+    }
+    int q[4];
+    q[0] = p - 2;
+    q[1] = p + 2;
+    q[2] = p - 2 * W;
+    q[3] = p + 2 * W;
+    const float inv = 1.0f / (2.0f * sig * sig);
+    // 中心样本权重恒为 1：既让平坦区等价于 5 点平均（降噪更充分），又保证
+    // 四邻权重全部下溢为 0 时 sw 不为 0（否则 0/0 得到 NaN，写回 0 会在
+    // 镜面高光上留下品红噪点）。
+    float sw = 1.0f, sv = v0, mn = v0, mx = v0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float v = (float)src[q[i]];
+        if (v >= 65000.0f) {
+            dst[p] = src[p];
+            return;
+        }
+        float d = v - v0;
+        float w = __expf(-d * d * inv);
+        sw += w;
+        sv += w * v;
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+    }
+    // 5 点散布门控：纯噪声下散布通常 < 3.2 sig；单像素亮斑/暗斑（散布远超
+    // 噪声）不参与混合，避免在细边缘上抹出彩色边。
+    float ds = fmaxf((mx - mn) - 3.2f * sig, 0.0f);
+    float gate = __expf(-ds * ds / (2.0f * sig * sig));
+    float out = v0 + alpha * gate * (sv / sw - v0);
+    dst[p] = (unsigned short)clip16((int)(out + 0.5f));
+}
 
 // ------------------------------------------------------------ AHD green H / V
 extern "C" __global__ void k_green(const unsigned short *bayer, int W, int H,
@@ -451,6 +526,93 @@ extern "C" __global__ void k_cfa_stats(const unsigned short *bayer, int W,
     }
 }
 
+// Hot-pixel detection (LibRaw hide_hots). Writes HOT flag and replacement
+// into hotVal; the caller applies them in a second kernel, so neighbours
+// are always read from the untouched original data.
+extern "C" __global__ void k_dht_hots(const float *rr, const float *gg,
+                                      const float *bb, int W, int H,
+                                      unsigned int filters, int PW,
+                                      unsigned char *ndir, float *hotVal) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int p = (y + 4) * PW + (x + 4);
+    int i = y * W + x;
+    int c = fc_of(filters, y, x);
+    if (c == 3) c = 1;
+    const float *P = dht_plane(rr, gg, bb, c);
+
+    const float *Q = nullptr;
+    const float *R = nullptr;
+    float gx1, gx2, gy1, gy2;
+    if (c != 1) {
+        Q = gg;
+        R = gg;
+        gx1 = gg[p + 1];
+        gx2 = gg[p - 1];
+        gy1 = gg[p + PW];
+        gy2 = gg[p - PW];
+    } else {
+        int js = fc_of(filters, y, 0) & 1;
+        int kc = fc_of(filters, y, js);
+        if (kc == 3) kc = 1;
+        Q = dht_plane(rr, gg, bb, kc);
+        R = dht_plane(rr, gg, bb, kc ^ 2);
+        gx1 = Q[p + 1];
+        gx2 = Q[p - 1];
+        gy1 = R[p + PW];
+        gy2 = R[p - PW];
+    }
+    float cv = P[p];
+    float vx1 = P[p + 2], vx2 = P[p - 2];
+    float vy1 = P[p + 2 * PW], vy2 = P[p - 2 * PW];
+    bool hi = cv > vx1 && cv > vx2 && cv > vy1 && cv > vy2 && cv > gx1 &&
+              cv > gx2 && cv > gy1 && cv > gy2;
+    bool lo = cv < vx1 && cv < vx2 && cv < vy1 && cv < vy2 && cv < gx1 &&
+              cv < gx2 && cv < gy1 && cv < gy2;
+    if (!hi && !lo) return;
+    float avg = 0;
+#pragma unroll
+    for (int dy = -2; dy <= 2; dy += 2)
+#pragma unroll
+        for (int dx = -2; dx <= 2; dx += 2) {
+            if (dx == 0 && dy == 0) continue;
+            avg += P[p + dy * PW + dx];
+        }
+    avg *= 0.125f;
+    if (dht_dist(cv, avg) <= 64.0f) return;
+
+    float dv, dh;
+    if (c != 1) {
+        dv = dht_dist(P[p - 2 * PW] * gg[p - PW], P[p + 2 * PW] * gg[p + PW]);
+        dh = dht_dist(P[p - 2] * gg[p - 1], P[p + 2] * gg[p + 1]);
+    } else {
+        dv = dht_dist(gg[p - 2 * PW] * R[p - PW], gg[p + 2 * PW] * R[p + PW]);
+        dh = dht_dist(gg[p - 2] * Q[p - 1], gg[p + 2] * Q[p + 1]);
+    }
+    ndir[p] |= 64;
+    hotVal[i] = dv > dh ? (vx1 + vx2) * 0.5f : (vy1 + vy2) * 0.5f;
+}
+
+extern "C" __global__ void k_dht_hots_apply(const float *hotVal,
+                                            unsigned char *ndir, int W, int H,
+                                            unsigned int filters, int PW,
+                                            float *rr, float *gg, float *bb) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    int p = (y + 4) * PW + (x + 4);
+    if (!(ndir[p] & 64)) return;
+    int c = fc_of(filters, y, x);
+    if (c == 3) c = 1;
+    float v = hotVal[y * W + x];
+    if (c == 0)
+        rr[p] = v;
+    else if (c == 1)
+        gg[p] = v;
+    else
+        bb[p] = v;
+}
 
 __device__ __forceinline__ int dht_hv_grb(const float *P, const float *G, int p, int PW) {
     float hv1 = 2.0f * G[p - PW] / (P[p - 2 * PW] + P[p]);
@@ -625,6 +787,11 @@ extern "C" __global__ void k_dht_greens(float *rr, float *gg, float *bb, int W,
         float balance=fminf(gs,ps)/fmaxf(1.f,fmaxf(gs,ps));
         k*=fminf(1.f,fmaxf(0.f,(balance-.42f)*3.f));
         eg+=k*(v*(gs+32.f)/(ps+32.f)-eg);
+    }else if(floorG>0.f){
+        float ref=.32f*floorG;
+        float energy=fmaxf(ax,ay);
+        float k=ref*ref/(ref*ref+energy*energy);
+        eg+=k*(.25f*(l+r+u+d)-eg);
     }
     if (eg > chmax1)
         eg = chmax1;
@@ -876,6 +1043,15 @@ extern "C" __global__ void k_dht_finish(const float *rr, const float *gg,
     int c = fc_of(filters, y, x);
     if (c == 3) c = 1;
     float fr = rr[p], fg = gg[p], fb = bb[p];
+    if (ndir && (ndir[p] & 64)) {
+        float v = (float)bayer[i];
+        if (c == 0)
+            fr = v;
+        else if (c == 1)
+            fg = v;
+        else
+            fb = v;
+    }
     int R = (int)fr, G = (int)fg, B = (int)fb;
     R = R < 0 ? 0 : (R > 65535 ? 65535 : R);
     G = G < 0 ? 0 : (G > 65535 ? 65535 : G);
@@ -1066,126 +1242,178 @@ extern "C" __global__ void k_cross(BAYER_ARGS){
     }
 }
 
-// GPU variant of Emil Martinec's AMaZE. Split directional estimates,
-// Nyquist detection, area interpolation and diagonal color interpolation.
-// The center sample is never replaced. Scratch planes are reused by stage.
-__device__ __forceinline__ float sqA(float t){return t*t;}
-__device__ __forceinline__ float estimateA(float u,float v,float a,float z){
-    float ratio=2*a/(1+u+v);
-    float ha=a+.5f*(u-v);
-    float pred=fabsf(ratio-1.f)<.75f && fmaxf(u,a)<60000?u*ratio:ha;
-    float lo=fminf(a,z),hi=fmaxf(a,z);
-    if(pred<lo||pred>hi){
-        float mix=fminf(1.f,2.f*fabsf(pred-u)/(1+u+fabsf(pred)));
-        pred+=mix*(fminf(hi,fmaxf(lo,pred))-pred);
-    }
-    return pred;
-}
-__device__ __forceinline__ float2 axisA(float *v,float *g,int d){
-    float a=estimateA(*v,v[-2*d],g[-d],g[d]);
-    float b=estimateA(*v,v[2*d],g[d],g[-d]);
-    float da=.5f+fabsf(v[0]-v[-2*d])+fabsf(g[-d]-g[-3*d]);
-    float db=.5f+fabsf(v[0]-v[2*d])+fabsf(g[d]-g[3*d]);
-    float ha=g[-d]+.5f*(*v-v[-2*d]),hb=g[d]+.5f*(*v-v[2*d]);
-    if(fabsf(ha-hb)<fabsf(a-b)){a=ha;b=hb;}
-    return make_float2((db*a+da*b)/(da+db)-*v,sqA(a-b));
-}
-extern "C" __global__ void k_amaze_diff(BAYER_ARGS){
-    SITE;
-    if(c&1)return;
-    float *v=(c?b:r)+p;
-    float2 dh=axisA(v,g+p,1),dv=axisA(v,g+p,s);
-    int n=s*(h+8);
-    tmp[p]=dh.x;tmp[n+p]=dv.x;
-    tmp[2*n+p]=dh.y;tmp[3*n+p]=dv.y;
-}
-__device__ __forceinline__ float varA(float *v,int d){
-    return sqA(v[-2*d]-*v)+sqA(v[2*d]-*v)+sqA(v[-2*d]-v[2*d])+1.f;
-}
-extern "C" __global__ void k_amaze_select(BAYER_ARGS){
-    SITE;
-    int n=s*(h+8);
-    if(c&1){dir[p]=.5f;return;}
-    dir[p]=.5f;dir[n+p]=0;
-    if(x<2||y<2||x>=w-2||y>=h-2)return;
-    float vh=varA(tmp+p,1),vv=varA(tmp+n+p,s);
-    float a=vh/(vh+vv);
-    float eh=1,ev=1,ny=0;
-    for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
-        if((i+j)&1)continue;
-        int q=p+j*s+i;
-        eh+=tmp[2*n+q];ev+=tmp[3*n+q];
-        ny+=(q==p?2.f:1.f)*(sqA(tmp[q]-tmp[n+q])-.5f*(sqA(g[q-1]-g[q+1])+sqA(g[q-s]-g[q+s])));
-    }
-    float z=eh/(eh+ev);
-    dir[p]=((a-.5f)*(z-.5f)<0 || fabsf(z-.5f)>fabsf(a-.5f))?z:a;
-    dir[n+p]=ny>0;
-}
-extern "C" __global__ void k_amaze_nyquist(BAYER_ARGS){
-    SITE;
-    int n=s*(h+8);
-    if(c&1)return;
-    float t=dir[p];
-    if(x>=4&&y>=4&&x<w-4&&y<h-4){
-        t=preferAxis(dir+p,s);
-        int hits=0;
-        for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++)
-            if(abs(i)+abs(j)<=2&&!((i+j)&1))hits+=int(dir[n+p+j*s+i]);
-        if(hits>=5 && x>=7&&y>=7&&x<w-7&&y<h-7){
-            float sh=0,sv=0,hh=0,vv=0,count=0;
-            for(int j=-6;j<=6;j+=2)for(int i=-6;i<=6;i+=2){
-                int q=p+j*s+i;
-                if(!dir[n+q])continue;
-                float u=(c?b:r)[q],dh=u-.5f*(g[q-1]+g[q+1]),dv=u-.5f*(g[q-s]+g[q+s]);
-                sh+=dh;sv+=dv;hh+=dh*dh;vv+=dv*dv;count++;
-            }
-            if(count>=3){
-                float hvar=1+fabsf(count*hh-sh*sh),vvar=1+fabsf(count*vv-sv*sv);
-                t=hvar/(hvar+vvar);
-            }
-        }
-    }
-    tmp[2*n+p]=t;
-}
-extern "C" __global__ void k_amaze_green(BAYER_ARGS){
-    SITE;
-    int n=s*(h+8);
-    if(c&1){
-        if(x&&y&&x<w-1&&y<h-1){
-            float *u=tmp+2*n+p;
-            dir[p]=1-.25f*(u[-1]+u[1]+u[-s]+u[s]);
-        }
-        return;
-    }
-    float t=tmp[2*n+p];
-    if(dir[n+p] && x>=4&&y>=4&&x<w-4&&y<h-4){
-        float vh=1,vv=1;
-        for(int j=-2;j<=2;j++)for(int i=-2;i<=2;i++){
-            if((i+j)&1)continue;
-            int q=p+j*s+i;
-            float a=tmp[2*n+q],gg=(c==0?r:b)[q]+tmp[q]+a*(tmp[n+q]-tmp[q]);
-            vh+=sqA(gg-.5f*(g[q+1]+g[q-1]));vv+=sqA(gg-.5f*(g[q+s]+g[q-s]));
-        }
-        t=vh/(vh+vv);
-    }
-    float *v=(c==0?r:b)+p;
-    g[p]=textureGreen(*v+tmp[p]+t*(tmp[n+p]-tmp[p]),v,g+p,s);
-}
-__device__ __forceinline__ float diagA(const float *v,const float *g,int d,float &ws){
-    float a=v[d]-g[d],z=v[3*d]-g[3*d],q=v[-d]-g[-d];
-    float wt=1.f/(1+fabsf(a-z)+fabsf(a-q)+fabsf(g[d]-g[-d]));
-    ws+=wt;return wt*(1.325f*a-.175f*z-.15f*q);
-}
-extern "C" __global__ void k_amaze_rb(BAYER_ARGS){
-    SITE;
-    if(c&1)return;
-    float *v=(c==0?b:r)+p,ws=0;
-    float d=diagA(v,g+p,s+1,ws);
-    d+=diagA(v,g+p,-s-1,ws);d+=diagA(v,g+p,s-1,ws);d+=diagA(v,g+p,1-s,ws);
-    *v=g[p]+d/ws;
-}
 #undef SITE
 #undef BAYER_ARGS
+// =====================================================================
+// 色度净化（高 ISO 彩色脏点抑制）
+// 半分辨率 + sqrt 感知空间，只平滑 Cb/Cr，亮度 Y 逐像素保留，
+// 与 CPU CleanChromaHalf 同算法。中间值用 16-bit 存，量化系数 256。
+// =====================================================================
+__device__ __forceinline__ float chr_f(unsigned short v) {
+    return (float)v * (1.0f / 256.0f);
+}
+__device__ __forceinline__ unsigned short chr_q(float v) {
+    int q = (int)(v * 256.0f + 0.5f);
+    return (unsigned short)(q < 0 ? 0 : (q > 65535 ? 65535 : q));
+}
+
+// 2x2 平均 + sqrt 编码 + RGB -> YCbCr
+extern "C" __global__ void k_chroma_down(const float *r,
+                                         const float *g,
+                                         const float *b, int W, int H,
+                                         int HW, int HH, unsigned short *oY,
+                                         unsigned short *oCb,
+                                         unsigned short *oCr) {
+    int hx = blockIdx.x * blockDim.x + threadIdx.x;
+    int hy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (hx >= HW || hy >= HH) return;
+    int x0 = hx * 2, x1 = min(x0 + 2, W);
+    int y0 = hy * 2, y1 = min(y0 + 2, H);
+    float sr = 0.f, sg = 0.f, sb = 0.f;
+    int n = 0;
+    for (int y = y0; y < y1; ++y) {
+        int row = y * W;
+        for (int x = x0; x < x1; ++x, ++n) {
+            sr += (float)r[row + x];
+            sg += (float)g[row + x];
+            sb += (float)b[row + x];
+        }
+    }
+    if (!n) return;
+    const float inv65535 = 1.0f / 65535.0f;
+    float rr = sqrtf(fmaxf(0.f,sr / (float)n * inv65535)) * 255.0f;
+    float gg = sqrtf(fmaxf(0.f,sg / (float)n * inv65535)) * 255.0f;
+    float bb = sqrtf(fmaxf(0.f,sb / (float)n * inv65535)) * 255.0f;
+    size_t i = (size_t)hy * HW + hx;
+    oY[i] = chr_q(0.299f * rr + 0.587f * gg + 0.114f * bb);
+    oCb[i] = chr_q(-0.168736f * rr - 0.331264f * gg + 0.5f * bb + 128.0f);
+    oCr[i] = chr_q(0.5f * rr - 0.418688f * gg - 0.081312f * bb + 128.0f);
+}
+
+// 水平亮度引导双边
+extern "C" __global__ void k_chroma_h(const unsigned short *Y,
+                                      const unsigned short *Cb,
+                                      const unsigned short *Cr, int HW, int HH,
+                                      int R, float ss, float inv2y,
+                                      float inv2c, unsigned short *oTb,
+                                      unsigned short *oTr) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= HW || y >= HH) return;
+    size_t i = (size_t)y * HW + x;
+    float yi = chr_f(Y[i]), cbi = chr_f(Cb[i]), cri = chr_f(Cr[i]);
+    float sw = 0.f, sb = 0.f, sr = 0.f;
+    int x0 = max(0, x - R), x1 = min(HW - 1, x + R);
+    for (int xx = x0; xx <= x1; ++xx) {
+        int d = xx - x;
+        size_t j = (size_t)y * HW + xx;
+        float yj = chr_f(Y[j]), cbj = chr_f(Cb[j]), crj = chr_f(Cr[j]);
+        float dy = yj - yi, db = cbj - cbi, dr = crj - cri;
+        float e = (float)(d * d) / (2.0f * ss * ss) +
+                  dy * dy * inv2y + (db * db + dr * dr) * inv2c;
+        float wgt = __expf(-e);
+        sw += wgt;
+        sb += wgt * cbj;
+        sr += wgt * crj;
+    }
+    oTb[i] = chr_q(sb / sw);
+    oTr[i] = chr_q(sr / sw);
+}
+
+// 垂直亮度引导双边
+extern "C" __global__ void k_chroma_v(const unsigned short *Y,
+                                      const unsigned short *Tb,
+                                      const unsigned short *Tr, int HW, int HH,
+                                      int R, float ss, float inv2y,
+                                      float inv2c, unsigned short *oCb,
+                                      unsigned short *oCr) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= HW || y >= HH) return;
+    size_t i = (size_t)y * HW + x;
+    float yi = chr_f(Y[i]), cbi = chr_f(Tb[i]), cri = chr_f(Tr[i]);
+    float sw = 0.f, sb = 0.f, sr = 0.f;
+    int y0 = max(0, y - R), y1 = min(HH - 1, y + R);
+    for (int yy = y0; yy <= y1; ++yy) {
+        int d = yy - y;
+        size_t j = (size_t)yy * HW + x;
+        float yj = chr_f(Y[j]), cbj = chr_f(Tb[j]), crj = chr_f(Tr[j]);
+        float dy = yj - yi, db = cbj - cbi, dr = crj - cri;
+        float e = (float)(d * d) / (2.0f * ss * ss) +
+                  dy * dy * inv2y + (db * db + dr * dr) * inv2c;
+        float wgt = __expf(-e);
+        sw += wgt;
+        sb += wgt * cbj;
+        sr += wgt * crj;
+    }
+    oCb[i] = chr_q(sb / sw);
+    oCr[i] = chr_q(sr / sw);
+}
+
+// 双线性上采样色度，亮度 Y 用全分辨率逐像素值，重建 RGB
+extern "C" __global__ void k_chroma_up(const unsigned short *Cb,
+                                       const unsigned short *Cr, int HW, int HH,
+                                       int W, int H, float *r,
+                                       float *g,
+                                       float *b) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+
+    float fx = ((float)x - 0.5f) * 0.5f;
+    int hx0 = (int)floorf(fx);
+    float ax = fx - (float)hx0;
+    if (hx0 < 0) {
+        hx0 = 0;
+        ax = 0.0f;
+    }
+    if (hx0 > HW - 1) {
+        hx0 = HW - 1;
+        ax = 0.0f;
+    }
+    int hx1 = min(hx0 + 1, HW - 1);
+
+    float fy = ((float)y - 0.5f) * 0.5f;
+    int hy0 = (int)floorf(fy);
+    float ay = fy - (float)hy0;
+    if (hy0 < 0) {
+        hy0 = 0;
+        ay = 0.0f;
+    }
+    if (hy0 > HH - 1) {
+        hy0 = HH - 1;
+        ay = 0.0f;
+    }
+    int hy1 = min(hy0 + 1, HH - 1);
+
+    size_t i00 = (size_t)hy0 * HW + hx0;
+    size_t i10 = (size_t)hy0 * HW + hx1;
+    size_t i01 = (size_t)hy1 * HW + hx0;
+    size_t i11 = (size_t)hy1 * HW + hx1;
+    float cbTop = chr_f(Cb[i00]) + (chr_f(Cb[i10]) - chr_f(Cb[i00])) * ax;
+    float cbBot = chr_f(Cb[i01]) + (chr_f(Cb[i11]) - chr_f(Cb[i01])) * ax;
+    float crTop = chr_f(Cr[i00]) + (chr_f(Cr[i10]) - chr_f(Cr[i00])) * ax;
+    float crBot = chr_f(Cr[i01]) + (chr_f(Cr[i11]) - chr_f(Cr[i01])) * ax;
+    float cb = cbTop + (cbBot - cbTop) * ay;
+    float cr = crTop + (crBot - crTop) * ay;
+
+    size_t i = (size_t)y * W + x;
+    const float inv65535 = 1.0f / 65535.0f;
+    // Preserve signed or extended scene values outside the legacy filter domain.
+    if(fminf(r[i],fminf(g[i],b[i]))<0.f || fmaxf(r[i],fmaxf(g[i],b[i]))>65535.f)return;
+    float rr = sqrtf((float)r[i] * inv65535) * 255.0f;
+    float gg = sqrtf((float)g[i] * inv65535) * 255.0f;
+    float bb = sqrtf((float)b[i] * inv65535) * 255.0f;
+    float yy = 0.299f * rr + 0.587f * gg + 0.114f * bb;
+    float nr = yy + 1.402f * (cr - 128.0f);
+    float ng = yy - 0.344136f * (cb - 128.0f) - 0.714136f * (cr - 128.0f);
+    float nb = yy + 1.772f * (cb - 128.0f);
+
+    r[i]=nr*fabsf(nr)*(65535.f/65025.f);
+    g[i]=ng*fabsf(ng)*(65535.f/65025.f);
+    b[i]=nb*fabsf(nb)*(65535.f/65025.f);
+}
+
 
 // --------------------------------------- LUT + dither + flip -> BGRA + hist
 // 三角抖动（TPDF）：每像素、每通道独立，峰峰值 ±0.5 LSB。
@@ -1333,6 +1561,31 @@ __device__ __forceinline__ void agxMapPixel(float r16,float g16,float b16,
     bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
 }
 
+// 与 CPU SharpenBgra 完全相同的 3x3 高通 + 阈值 + 百分比缩放。
+extern "C" __global__ void k_sharpen(unsigned char *bgra, const unsigned char *lum,
+                                     int W, int H, int amt, int th) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < 1 || x >= W - 1 || y < 1 || y >= H - 1) return;
+    int i = y * W + x;
+    int hp = 4 * (int)lum[i] - (int)lum[i - W] - (int)lum[i + W] -
+             (int)lum[i - 1] - (int)lum[i + 1];
+    int edge=abs((int)lum[i-1]-lum[i+1])+abs((int)lum[i-W]-lum[i+W]);
+    th=th-edge>3?th-edge:3;
+    if (hp > th)
+        hp -= th;
+    else if (hp < -th)
+        hp += th;
+    else
+        return;
+    int d = (hp * amt + (hp > 0 ? 200 : -200)) / 400;
+    if (!d) return;
+    unsigned char *p = bgra + (size_t)i * 4;
+    int b = (int)p[0] + d, g = (int)p[1] + d, r = (int)p[2] + d;
+    p[0] = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b));
+    p[1] = (unsigned char)(g < 0 ? 0 : (g > 255 ? 255 : g));
+    p[2] = (unsigned char)(r < 0 ? 0 : (r > 255 ? 255 : r));
+}
 
 extern "C" __global__ void k_hist(const unsigned char *bgra, int W, int H,
                                   unsigned int *ghist) {
@@ -1384,7 +1637,7 @@ extern "C" __global__ void k_display(const float *r,
                                      const unsigned short *lut, int tone,
                                      const float *yLut,
                                      const unsigned short *oetf, int flip,
-                                     unsigned char *out, int OW, int OH) {
+                                     unsigned char *out, int OW, int OH, unsigned char* lum) {
     int total = OW * OH;
     int stride = gridDim.x * blockDim.x;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -1420,6 +1673,7 @@ extern "C" __global__ void k_display(const float *r,
         out[oi * 4 + 1] = (unsigned char)gg;
         out[oi * 4 + 2] = (unsigned char)rr;
         out[oi * 4 + 3] = 255;
+        if(lum)lum[oi]=(unsigned char)((rr*77+gg*150+bb*29)>>8);
     }
 }
 
@@ -1513,4 +1767,11 @@ extern "C" __global__ void k_dcp(float*r,float*g,float*b,int w,int h,
     if(x>=w||y>=h)return;
     int i=y*w+x;
     correctDcp(r[i],g[i],b[i],table,hues,sats);
+}
+
+extern "C" __global__ void k_sample_cfa(const unsigned short* raw,int w,int h,unsigned filters,unsigned* bins){
+    int x=2+8*(blockIdx.x*blockDim.x+threadIdx.x),y=1+11*(blockIdx.y*blockDim.y+threadIdx.y);
+    if(x>=w-3||y>=h-2||!(fc_of(filters,y,x)&1)||!(fc_of(filters,y,x+2)&1))return;
+    int d=abs(int(raw[y*w+x+2])-int(raw[y*w+x]));
+    atomicAdd(bins+(d>1023?1023:d),1u);
 }

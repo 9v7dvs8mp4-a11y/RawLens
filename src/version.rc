@@ -1,8 +1,8 @@
 101 ICON "src/RawLens.ico"
 #include <winver.h>
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,1,1,0
+PRODUCTVERSION 2,1,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -10,10 +10,10 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "FileDescription", "RawLens 2.1.0"
-   VALUE "FileVersion", "2.1.0"
+   VALUE "FileDescription", "RawLens 2.1.1"
+   VALUE "FileVersion", "2.1.1"
    VALUE "ProductName", "RawLens"
-   VALUE "ProductVersion", "2.1.0"
+   VALUE "ProductVersion", "2.1.1"
    VALUE "OriginalFilename", "RawLens.exe"
   END
  END

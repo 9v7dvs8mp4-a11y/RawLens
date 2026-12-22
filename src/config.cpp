@@ -48,12 +48,22 @@ void Config::Load(const std::wstring &p) {
     demosaicQuality = ReadInt(L"decode", L"demosaicQuality", demosaicQuality, p);
     if (demosaicQuality != 0 && demosaicQuality != 2 && demosaicQuality != 3 &&
         demosaicQuality != 4 && demosaicQuality != 11 && demosaicQuality != 12 &&
-        demosaicQuality != 13 && demosaicQuality != 14)
+        demosaicQuality != 13)
         demosaicQuality = 11;
     demosaic = ReadInt(L"decode", L"demosaic", demosaic ? 1 : 0, p) != 0;
+    noiseReduction = ReadInt(L"decode", L"noiseReduction", noiseReduction ? 1 : 0, p) != 0;
+    nrThreshold = ReadInt(L"decode", L"nrThreshold", nrThreshold, p);
+    if (nrThreshold < 1) nrThreshold = 1;
+    if (nrThreshold > 1000) nrThreshold = 1000;
+    sharpen = ReadInt(L"decode", L"sharpen", sharpen ? 1 : 0, p) != 0;
+    sharpenAmount = ReadInt(L"decode", L"sharpenAmount", sharpenAmount, p);
+    if (sharpenAmount < 0) sharpenAmount = 0;
+    if (sharpenAmount > 150) sharpenAmount = 150;
+    // v1.5 及更早的配置默认 AHD；v1.6 起默认 DHT + 捕获锐化，避免老 ini 把画质锁在旧路径。
     int decodeVersion = ReadInt(L"decode", L"version", 1, p);
     if (decodeVersion < 2) {
         demosaicQuality = 11;
+        sharpen = true;
     }
     colorMode = ReadInt(L"decode", L"colorMode", colorMode, p);
     if (colorMode < 0 || colorMode > 1) colorMode = 0;
@@ -105,6 +115,10 @@ void Config::Save(const std::wstring &p) const {
     WriteInt(L"cache", L"version", 3, p);
     WriteInt(L"decode", L"demosaicQuality", demosaicQuality, p);
     WriteInt(L"decode", L"demosaic", demosaic ? 1 : 0, p);
+    WriteInt(L"decode", L"noiseReduction", noiseReduction ? 1 : 0, p);
+    WriteInt(L"decode", L"nrThreshold", nrThreshold, p);
+    WriteInt(L"decode", L"sharpen", sharpen ? 1 : 0, p);
+    WriteInt(L"decode", L"sharpenAmount", sharpenAmount, p);
     WriteInt(L"decode", L"version", 2, p);
     WriteInt(L"decode", L"colorMode", colorMode, p);
     WriteInt(L"decode", L"tone", tone, p);

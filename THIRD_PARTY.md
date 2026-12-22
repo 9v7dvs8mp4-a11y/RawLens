@@ -21,4 +21,4 @@ RawLens 自有代码采用 [GPL-3.0-only](LICENSE)。下列项目保留各自版
 - 感谢 [w64devkit](https://github.com/skeeto/w64devkit)、[MinGW-w64](https://www.mingw-w64.org/)、[GCC](https://gcc.gnu.org/) 与 [libgomp](https://gcc.gnu.org/onlinedocs/libgomp/) 提供 Windows 编译环境和 OpenMP 运行支持。
 - 平台接口包括 Microsoft Direct3D 11、DirectCompute、Direct2D、DirectWrite、WIC 和 NVIDIA CUDA。仓库提供 RawLens 的着色器、CUDA 内核源码和生成的头文件，不附带显卡驱动、CUDA 工具链或 Adobe 相机配置文件。
 
-- 2.1 的 RCD 算法参考 Luis Sanz Rodríguez 的 [RCD-Demosaicing](https://github.com/LuisSR/RCD-Demosaicing)。感谢 Emil Martinec 的 AMaZE 和 [librtprocess](https://github.com/CarVac/librtprocess/blob/master/src/demosaic/amaze.cc) 贡献者。RawLens 实现了适配自身 GPU 数据布局的变体。
+- 2.1 的 RCD 算法参考 Luis Sanz Rodríguez 的 [RCD-Demosaicing](https://github.com/LuisSR/RCD-Demosaicing)。历史版本 2.1.0 的实验实现已移除。感谢 Emil Martinec 的 AMaZE 和 [librtprocess](https://github.com/CarVac/librtprocess/blob/master/src/demosaic/amaze.cc) 贡献者。

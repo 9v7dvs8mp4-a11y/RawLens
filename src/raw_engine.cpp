@@ -21,8 +21,8 @@ static double NowMs() {
 
 std::wstring DecodeOptions::KeySuffix() const {
     wchar_t buf[160];
-    swprintf(buf, 160, L"d%d-q%d-c%d-x%d-g%d-l%d-f%d-i%d-p%d", demosaic ? 1 : 0, quality,
-             colorMode,
+    swprintf(buf, 160, L"d%d-q%d-n%d-t%d-s%d-a%d-c%d-x%d-g%d-l%d-f%d-i%d-p%d", demosaic ? 1 : 0, quality,
+             noiseReduction ? 1 : 0, nrThreshold, sharpen ? 1 : 0, sharpenAmount, colorMode,
              tone, cuda ? 1 : 0, lockedGain, xtrans, interop ? 1 : 0, dcp);
     return std::wstring(buf)+(crxGpu?L"-crxgpu":L"");
 }
@@ -949,7 +949,146 @@ static void DebugAgxScene(const ushort (*src)[4], int w, int h, int colors,
                  (unsigned long long)overAgx);
 }
 
-static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::Correction &map,
+// 色度净化：只处理 Cb/Cr，亮度 Y 逐像素保留。
+// 在半分辨率、近似感知（sqrt）空间做亮度引导双边滤波，专门压掉高感下成片的
+// 彩色脏点/色度噪声；亮度纹理（羽毛、文字、织物）不会被磨平。
+struct ChromaGuide {
+    int hw=0,hh=0;
+    std::vector<float> Cb,Cr;
+    template<class Transform>
+    void prepare(const ushort (*src)[4],int w,int h,int colors,float iso,Transform transform) {
+    if (colors < 3 || iso < 800.0f || w < 16 || h < 16) return;
+    const bool strong = iso > 3200.0f;
+    const int R = strong ? 6 : 4;
+    const float ss = strong ? 3.2f : 2.4f;
+    const float sy = strong ? 8.0f : 6.0f;
+    const float sc = strong ? 14.0f : 10.0f;
+    hw = (w + 1) / 2; hh = (h + 1) / 2;
+    const size_t HN = (size_t)hw * hh;
+    std::vector<float> Y(HN), tCb(HN), tCr(HN);
+    Cb.resize(HN); Cr.resize(HN);
+
+    const float inv65535 = 1.0f / 65535.0f;
+
+#pragma omp parallel for schedule(static)
+    for (int hy = 0; hy < hh; ++hy) {
+        const int y0 = hy * 2, y1 = std::min(y0 + 2, h);
+        for (int hx = 0; hx < hw; ++hx) {
+            const int x0 = hx * 2, x1 = std::min(x0 + 2, w);
+            double sr = 0, sg = 0, sb = 0;
+            int n = 0;
+            for (int y = y0; y < y1; ++y) {
+                const ushort (*row)[4] = src + (size_t)y * w;
+                for (int x = x0; x < x1; ++x, ++n) {
+                    float r=row[x][0],g=row[x][1],b=row[x][2];
+                    transform(r,g,b);
+                    sr+=r;sg+=g;sb+=b;
+                }
+            }
+            if (!n) continue;
+            // sqrt 近似 gamma 2.0，让噪声幅度接近人眼感知尺度。
+            const float rr = std::sqrt(std::max(0.f,float(sr / n)*inv65535)) * 255.0f;
+            const float gg = std::sqrt(std::max(0.f,float(sg / n)*inv65535)) * 255.0f;
+            const float bb = std::sqrt(std::max(0.f,float(sb / n)*inv65535)) * 255.0f;
+            const size_t i = (size_t)hy * hw + hx;
+            Y[i] = 0.299f * rr + 0.587f * gg + 0.114f * bb;
+            Cb[i] = -0.168736f * rr - 0.331264f * gg + 0.5f * bb + 128.0f;
+            Cr[i] = 0.5f * rr - 0.418688f * gg - 0.081312f * bb + 128.0f;
+        }
+    }
+
+    std::vector<float> spW((size_t)(2 * R + 1));
+    for (int d = -R; d <= R; ++d)
+        spW[(size_t)(d + R)] = std::exp(-(float)(d * d) / (2.0f * ss * ss));
+    const float inv2y = 1.0f / (2.0f * sy * sy);
+    const float inv2c = 1.0f / (2.0f * sc * sc);
+
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < hh; ++y) {
+        for (int x = 0; x < hw; ++x) {
+            const size_t i = (size_t)y * hw + x;
+            float sw = 0, sb = 0, sr = 0;
+            const int x0 = std::max(0, x - R), x1 = std::min(hw - 1, x + R);
+            for (int xx = x0; xx <= x1; ++xx) {
+                const size_t j = (size_t)y * hw + xx;
+                const float dy = Y[j] - Y[i];
+                const float db = Cb[j] - Cb[i];
+                const float dr = Cr[j] - Cr[i];
+                const float wgt = spW[(size_t)(xx - x + R)] *
+                                  std::exp(-(dy * dy * inv2y +
+                                             (db * db + dr * dr) * inv2c));
+                sw += wgt;
+                sb += wgt * Cb[j];
+                sr += wgt * Cr[j];
+            }
+            tCb[i] = sb / sw;
+            tCr[i] = sr / sw;
+        }
+    }
+
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < hh; ++y) {
+        const int y0 = std::max(0, y - R), y1 = std::min(hh - 1, y + R);
+        for (int x = 0; x < hw; ++x) {
+            const size_t i = (size_t)y * hw + x;
+            float sw = 0, sb = 0, sr = 0;
+            for (int yy = y0; yy <= y1; ++yy) {
+                const size_t j = (size_t)yy * hw + x;
+                const float dy = Y[j] - Y[i];
+                const float db = tCb[j] - tCb[i];
+                const float dr = tCr[j] - tCr[i];
+                const float wgt = spW[(size_t)(yy - y + R)] *
+                                  std::exp(-(dy * dy * inv2y +
+                                             (db * db + dr * dr) * inv2c));
+                sw += wgt;
+                sb += wgt * tCb[j];
+                sr += wgt * tCr[j];
+            }
+            Cb[i] = sb / sw;
+            Cr[i] = sr / sw;
+        }
+    }
+    }
+    void apply(int x,int y,float &red,float &green,float &blue) const {
+        if(Cb.empty() || std::min({red,green,blue})<0.f || std::max({red,green,blue})>65535.f)return;
+        constexpr float inv65535=1.f/65535.f;
+        float fy = ((float)y - 0.5f) * 0.5f;
+        int hy0 = (int)std::floor(fy);
+        float ay = fy - (float)hy0;
+        if (hy0 < 0) { hy0 = 0; ay = 0.0f; }
+        if (hy0 > hh - 1) { hy0 = hh - 1; ay = 0.0f; }
+        const int hy1 = std::min(hy0 + 1, hh - 1);
+            float fx = ((float)x - 0.5f) * 0.5f;
+            int hx0 = (int)std::floor(fx);
+            float ax = fx - (float)hx0;
+            if (hx0 < 0) { hx0 = 0; ax = 0.0f; }
+            if (hx0 > hw - 1) { hx0 = hw - 1; ax = 0.0f; }
+            const int hx1 = std::min(hx0 + 1, hw - 1);
+            const size_t i00 = (size_t)hy0 * hw + hx0;
+            const size_t i10 = (size_t)hy0 * hw + hx1;
+            const size_t i01 = (size_t)hy1 * hw + hx0;
+            const size_t i11 = (size_t)hy1 * hw + hx1;
+            const float cbTop = Cb[i00] + (Cb[i10] - Cb[i00]) * ax;
+            const float cbBot = Cb[i01] + (Cb[i11] - Cb[i01]) * ax;
+            const float crTop = Cr[i00] + (Cr[i10] - Cr[i00]) * ax;
+            const float crBot = Cr[i01] + (Cr[i11] - Cr[i01]) * ax;
+            const float cb = cbTop + (cbBot - cbTop) * ay;
+            const float cr = crTop + (crBot - crTop) * ay;
+
+            const float rr = std::sqrt(red * inv65535) * 255.0f;
+            const float gg = std::sqrt(green * inv65535) * 255.0f;
+            const float bb = std::sqrt(blue * inv65535) * 255.0f;
+            const float yy = 0.299f * rr + 0.587f * gg + 0.114f * bb;
+            const float r = yy + 1.402f * (cr - 128.0f);
+            const float g = yy - 0.344136f * (cb - 128.0f) - 0.714136f * (cr - 128.0f);
+            const float b = yy + 1.772f * (cb - 128.0f);
+            red=r*std::abs(r)*(65535.f/65025.f);
+            green=g*std::abs(g)*(65535.f/65025.f);
+            blue=b*std::abs(b)*(65535.f/65025.f);
+    }
+};
+
+static bool BuildDisplayDirect(LibRaw &raw, int sharpenAmount, int tone, int locked,const profile::Correction &map,
                                std::shared_ptr<ImageData> &img, std::wstring &err) {
     const auto &S = raw.imgdata.sizes;
     ushort(*src)[4] = raw.imgdata.image;
@@ -982,10 +1121,16 @@ static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::
         for(int i=0;i<3;i++)for(int j=0;j<3;j++)
             m[i][j]=wide[i][0]*cam[0][j]+wide[i][1]*cam[1][j]+wide[i][2]*cam[2][j];
     }
-    auto scene=[&](float &r,float &g,float &b){
+    auto transform=[&](float &r,float &g,float &b){
         float in[3]={r,g,b};
         auto channel=[&](int i){return m[i][0]*in[0]+m[i][1]*in[1]+m[i][2]*in[2];};
         r=channel(0);g=channel(1);b=channel(2);
+    };
+    ChromaGuide guide;
+    guide.prepare(src,sw,sh,colors,raw.imgdata.other.iso_speed,transform);
+    auto scene=[&](int x,int y,float &r,float &g,float &b){
+        transform(r,g,b);
+        guide.apply(x,y,r,g,b);
         if(!map.table.empty()&&colors==3)correctDcp(r,g,b,map.table.data(),map.hues,map.sats);
     };
 
@@ -1006,7 +1151,7 @@ static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::
         for(int y=0;y<sh;y+=4)for(int x=0;x<sw;x+=4){
             auto p=src[size_t(y)*sw+x];
             float r=p[0],g=colors==1?r:p[1],b=colors==1?r:p[2];
-            scene(r,g,b);
+            scene(x,y,r,g,b);
             int lum=ClampI(int(.2627f*r+.678f*g+.0593f*b+.5f),0,65535);
             ++sceneHist[lum>>8]; ++sceneCount;
         }
@@ -1048,9 +1193,14 @@ static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::
                     int rr, gg, bb;
                     if(agx){
                         float fr=r,fg=g,fb=b;
-                        scene(fr,fg,fb);
+                        scene(x,y,fr,fg,fb);
                         AgxMapPixel(fr,fg,fb,h,agxY,agxOetf,rr,gg,bb);
-                    }else MapDisplayPixel(r,g,b,h,false,lut.data(),agxY,agxOetf,rr,gg,bb);
+                    }else {
+                        float fr=r,fg=g,fb=b;
+                        guide.apply(x,y,fr,fg,fb);
+                        MapDisplayPixel(ClampI(int(fr+.5f),0,65535),ClampI(int(fg+.5f),0,65535),
+                                        ClampI(int(fb+.5f),0,65535),h,false,lut.data(),agxY,agxOetf,rr,gg,bb);
+                    }
                     d[0] = (uint8_t)bb;
                     d[1] = (uint8_t)gg;
                     d[2] = (uint8_t)rr;
@@ -1092,9 +1242,14 @@ static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::
                     int rr, gg, bb;
                     if(agx){
                         float fr=r,fg=g,fb=b;
-                        scene(fr,fg,fb);
+                        scene(sc,sr,fr,fg,fb);
                         AgxMapPixel(fr,fg,fb,h,agxY,agxOetf,rr,gg,bb);
-                    }else MapDisplayPixel(r,g,b,h,false,lut.data(),agxY,agxOetf,rr,gg,bb);
+                    }else {
+                        float fr=r,fg=g,fb=b;
+                        guide.apply(sc,sr,fr,fg,fb);
+                        MapDisplayPixel(ClampI(int(fr+.5f),0,65535),ClampI(int(fg+.5f),0,65535),
+                                        ClampI(int(fb+.5f),0,65535),h,false,lut.data(),agxY,agxOetf,rr,gg,bb);
+                    }
                     d[0] = (uint8_t)bb;
                     d[1] = (uint8_t)gg;
                     d[2] = (uint8_t)rr;
@@ -1108,9 +1263,44 @@ static bool BuildDisplayDirect(LibRaw &raw, int tone, int locked,const profile::
         }
     }
     ReduceBgraHistogram(local, nthreads, *img);
+    if (sharpenAmount > 0) SharpenBgra(img->bgra, img->w, img->h, sharpenAmount,SharpenThreshold(raw.imgdata.other.iso_speed));
     return true;
 }
 
+// 亮度通道 3x3 高通锐化：阈值以下不处理，避免把平坦区噪声一起放大。
+void SharpenBgra(std::vector<uint8_t> &bgra, int w, int h, int amountPct,int threshold) {
+    if (amountPct <= 0 || w < 3 || h < 3) return;
+    if (bgra.size() < (size_t)w * h * 4) return;
+    std::vector<uint8_t> y((size_t)w * h);
+    const int nthreads = std::max(1, omp_get_max_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int row = 0; row < h; ++row) {
+        const uint8_t *p = bgra.data() + (size_t)row * w * 4;
+        uint8_t *dy = y.data() + (size_t)row * w;
+        for (int x = 0; x < w; ++x, p += 4)
+            dy[x] = (uint8_t)((p[2] * 77 + p[1] * 150 + p[0] * 29) >> 8);
+    }
+    const int amt = amountPct;
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int row = 1; row < h - 1; ++row) {
+        const uint8_t *yc = y.data() + (size_t)row * w;
+        const uint8_t *yu = yc - w;
+        const uint8_t *yd = yc + w;
+        uint8_t *p = bgra.data() + ((size_t)row * w + 1) * 4;
+        for (int x = 1; x < w - 1; ++x, p += 4) {
+            int hp = 4 * yc[x] - yu[x] - yd[x] - yc[x - 1] - yc[x + 1];
+            const int th=std::max(3,threshold-std::abs(yc[x-1]-yc[x+1])-std::abs(yu[x]-yd[x]));
+            if (hp > th) hp -= th;
+            else if (hp < -th) hp += th;
+            else continue;
+            int d = (hp * amt + (hp > 0 ? 200 : -200)) / 400;
+            if (!d) continue;
+            p[0] = (uint8_t)ClampI((int)p[0] + d, 0, 255);
+            p[1] = (uint8_t)ClampI((int)p[1] + d, 0, 255);
+            p[2] = (uint8_t)ClampI((int)p[2] + d, 0, 255);
+        }
+    }
+}
 
 // 面积平均缩小代理：适应窗口时避免双线性跳采样造成的噪点和摩尔纹。
 bool BuildFitPreview(ImageData &img, int maxDim) {
@@ -1252,6 +1442,134 @@ static bool BuildCfaView(LibRaw &raw, const std::wstring &path, const DecodeOpti
     return true;
 }
 
+// 去马赛克之前的 CFA 结构滤波（CPU 回退路径，与 CUDA k_cfa 算法一致）。
+// 每个位点用上下左右 4 个同色邻点（间隔 2 的 Bayer 同色网格）做加权平均：
+// 差值在噪声带内时近似等权平均，明显超出噪声时权重衰减并用 5 点散布门控
+// 关闭混合。只改解码输入，不做显示层降噪；为保持结果确定，源数据先拷贝，
+// 滤波从拷贝读、写回原缓冲，避免同色邻点被并发改写。
+static void ApplyCfaFilter(LibRaw &raw) {
+    const auto &S = raw.imgdata.sizes;
+    const uint32_t filters = raw.imgdata.idata.filters;
+    ushort *rawbuf = raw.imgdata.rawdata.raw_image;
+    // filters<=9 表示 X-Trans 等非 Bayer CFA（LibRaw 用 9 标记），
+    // 间隔 2 的同色邻点假设不成立，直接跳过。
+    if (!rawbuf || filters <= 9u) return;
+    if (raw.imgdata.rawdata.color4_image) return;
+    const float iso = raw.imgdata.other.iso_speed;
+    if (!(iso >= 400.0f)) return;
+    int W = (int)S.width, H = (int)S.height;
+    if (W < 32 || H < 32) return;
+    const int left = (int)S.left_margin, top = (int)S.top_margin;
+    if (left + W > (int)S.raw_width || top + H > (int)S.raw_height) return;
+    size_t pitch2 = S.raw_pitch ? (S.raw_pitch / 2) : (size_t)S.raw_width;
+    if (pitch2 < (size_t)S.raw_width) pitch2 = S.raw_width;
+
+    float alpha = 0.80f;
+    if (const char *e = std::getenv("RAWLENS_CFA_ALPHA")) {
+        float v = (float)std::atof(e);
+        if (v >= 0.0f && v <= 1.0f) alpha = v;
+    }
+    if (const char *e = std::getenv("RAWLENS_CFAG_ALPHA")) {
+        float v = (float)std::atof(e);
+        if (v >= 0.0f && v <= 1.0f) alpha = v;
+    }
+    if (alpha <= 0.001f) return;
+
+    auto fc = [&](int y, int x) -> int {
+        int shift = ((((y << 1) & 14) | (x & 1)) << 1);
+        return (int)((filters >> shift) & 3u);
+    };
+
+    // ---- 按通道估计噪声 sigma ----
+    // 同色横向 +2 邻点差 d~N(0,σ√2)，|d| 的 25% 分位是 0.4506σ，用 p25
+    // 使估计对真实纹理偏保守。R/B 各自统计；G1/G2 合并。
+    uint32_t hist[3][1024] = {};
+    int ns[3] = {0, 0, 0};
+    for (int y = 1; y < H - 2; y += 11) {
+        const ushort *row = rawbuf + (size_t)(y + top) * pitch2 + left;
+        int take = 0;
+        for (int x = 2; x < W - 3; x += 2) {
+            int c0 = fc(y, x);
+            int c1 = fc(y, x + 2);
+            if (c0 != c1) continue;
+            if ((take++ & 3) != 0) continue;
+            int ch = (c0 == 0) ? 0 : (c0 == 2 ? 2 : 1);
+            int d = (int)row[x + 2] - (int)row[x];
+            if (d < 0) d = -d;
+            if (d > 1023) d = 1023;
+            ++hist[ch][d];
+            ++ns[ch];
+        }
+    }
+    float sig[3] = {0.0f, 0.0f, 0.0f};
+    for (int ch = 0; ch < 3; ++ch) {
+        if (ns[ch] <= 2048) continue;
+        uint32_t target = (uint32_t)(ns[ch] / 4), acc = 0;
+        int d25 = 0;
+        for (int i = 0; i < 1024; ++i) {
+            acc += hist[ch][i];
+            if (acc >= target) { d25 = i; break; }
+        }
+        float s = (float)d25 / 0.4506f;
+        if (s >= 4.0f && s <= 900.0f) sig[ch] = s;
+    }
+    if (sig[1] < 8.0f) return;
+    if (sig[0] <= 0.0f) sig[0] = sig[1];
+    if (sig[2] <= 0.0f) sig[2] = sig[1];
+
+    std::vector<ushort> src;
+    try {
+        src.resize((size_t)W * H);
+    } catch (...) {
+        return;
+    }
+    for (int y = 0; y < H; ++y) {
+        const ushort *r = rawbuf + (size_t)(y + top) * pitch2 + left;
+        std::memcpy(src.data() + (size_t)y * W, r, (size_t)W * 2);
+    }
+
+    const int nthreads = std::max(1, omp_get_max_threads());
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int y = 2; y < H - 2; ++y) {
+        const ushort *s0 = src.data() + (size_t)(y - 2) * W;
+        const ushort *s1 = src.data() + (size_t)y * W;
+        const ushort *s2 = src.data() + (size_t)(y + 2) * W;
+        ushort *drow = rawbuf + (size_t)(y + top) * pitch2 + left;
+        for (int x = 2; x < W - 2; ++x) {
+            int c = fc(y, x);
+            const float sg = sig[c == 0 ? 0 : (c == 2 ? 2 : 1)];
+            float v0 = (float)s1[x];
+            if (v0 >= 65000.0f) continue;
+            int hot = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const ushort *rr = s1 + (size_t)dy * W;
+                for (int dx = -1; dx <= 1; ++dx)
+                    if (dx | dy) hot += (rr[x + dx] >= 65000);
+            }
+            if (hot) continue;
+            const ushort *qs[4] = {&s1[x - 2], &s1[x + 2], &s0[x], &s2[x]};
+            if (qs[0][0] >= 65000 || qs[1][0] >= 65000 || qs[2][0] >= 65000 ||
+                qs[3][0] >= 65000)
+                continue;
+            const float inv = 1.0f / (2.0f * sg * sg);
+            float sw = 1.0f, sv = v0, mn = v0, mx = v0;
+            for (int i = 0; i < 4; ++i) {
+                float v = (float)qs[i][0];
+                float d = v - v0;
+                float w = std::exp(-d * d * inv);
+                sw += w;
+                sv += w * v;
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+            }
+            float ds = std::max((mx - mn) - 3.2f * sg, 0.0f);
+            float gate = std::exp(-ds * ds / (2.0f * sg * sg));
+            float outv = v0 + alpha * gate * (sv / sw - v0);
+            int iv = (int)(outv + 0.5f);
+            drow[x] = (ushort)(iv < 0 ? 0 : (iv > 65535 ? 65535 : iv));
+        }
+    }
+}
 
 static bool DecodeAttempt(bool allowResident,const std::wstring &path, const DecodeOptions &opt,
                    const std::atomic<int> *cancelGen, int myGen,
@@ -1268,10 +1586,10 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     P.use_camera_matrix = opt.colorMode == 1 ? 1 : 0;
     // LibRaw 没有 RCD；CPU 回退时用同级别高质量 AAHD，而不是被 LibRaw
     // 静默降级为 AHD。实际生效的算法记录在 ImageData::quality。
-    P.user_qual = (opt.quality >= 13) ? 12 : opt.quality;
+    P.user_qual = (opt.quality == 13) ? 12 : opt.quality;
     P.no_auto_bright = 1;   // 白点由自定义百分位色调映射决定
     P.highlight = 2;        // 高光通道混合，保留高光色彩而不是硬裁切
-    P.threshold = 0;
+    P.threshold = opt.noiseReduction ? (float)opt.nrThreshold : 0.0f;
     P.med_passes = 0;
     P.user_flip = -1;
 
@@ -1298,8 +1616,8 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     if (path.size()>=4 && !_wcsicmp(path.c_str()+path.size()-4,L".cr3")) omp_set_num_threads(std::min(4, priorThreads));
     const char* backend=std::getenv("RAWLENS_CRX");
     bool crx=opt.cuda && (opt.crxGpu || (backend && !_stricmp(backend,"gpu"))) && path.size()>=4 && !_wcsicmp(path.c_str()+path.size()-4,L".cr3");
-    bool direct=allowResident&&crx&&opt.demosaic&&
-        (opt.quality==11||(PreferCuda()&&(opt.quality==3||opt.quality>=13)));
+    bool direct=allowResident&&crx&&opt.demosaic&&!opt.noiseReduction&&
+        (opt.quality==11||(PreferCuda()&&(opt.quality==3||opt.quality==13)));
     struct CrxGuard{~CrxGuard(){ReleaseCrxSensor();}} sensorGuard;
     // crop_masked_pixels needs the two optical-black side strips. Nonstandard
     // masks and unusual pitch take the materialized path.
@@ -1342,6 +1660,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     img->externalDcp=external;
     img->openMs = t1 - t0;
     img->unpackMs = t2 - t1; img->crxGpu=CrxGpuUsed(); img->residentBayer=CrxSensor()!=nullptr;
+    const int sharpenAmount = opt.sharpen ? opt.sharpenAmount : 0;
 
     if (!opt.demosaic) {
         double tc = NowMs();
@@ -1356,8 +1675,8 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
 
     // GPU 路径：黑电平/白平衡/AHD 或 DHT 去马赛克/高光混合/色彩矩阵/色调映射全部在 CUDA 上完成。
     // 不支持的传感器、选项或任何 CUDA 错误都静默回退到 CPU。
-    if (opt.cuda && (opt.quality == 3 || opt.quality == 11 || opt.quality >= 13) &&
-        opt.demosaic) {
+    if (opt.cuda && (opt.quality == 3 || opt.quality == 11 || opt.quality == 13) &&
+        !opt.noiseReduction) {
         double gpuProc = 0, gpuDisp = 0;
         std::wstring gpuErr;
         bool cudaOk=PreferCuda() && CudaDecodeRaw(*raw,opt,cancelGen,myGen,img,gpuErr,
@@ -1401,6 +1720,9 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
         ReleaseCrxSensor();raw.reset();
         return DecodeAttempt(false,path,opt,cancelGen,myGen,out,err,lowPriority);
     }
+    // CPU 路径：去马赛克前做与 CUDA k_cfa 一致的 CFA 结构滤波。
+    // 用户显式开启 LibRaw 小波降噪（noiseReduction）时不叠加，避免双重平滑。
+    if (!opt.noiseReduction) ApplyCfaFilter(*raw);
     if (cancelGen && cancelGen->load() != myGen) { err = L"cancelled"; return false; }
 
     img->dualProfile = dual;
@@ -1417,7 +1739,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
 
     // 首选：直接在 16-bit 线性数据上做显示映射，省掉一次全图拷贝，
     // 并用百分位白点 + 柔性高光肩部避免溢出。
-    if (BuildDisplayDirect(*raw, opt.tone, opt.lockedGain, correction, img, err)) {
+    if (BuildDisplayDirect(*raw, sharpenAmount, opt.tone, opt.lockedGain, correction, img, err)) {
         double t4 = NowMs();
         ExtractExif(*raw, path, img->exif);
         img->exif.width = img->w;
@@ -1486,6 +1808,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     }
     double t5 = NowMs();
     LibRaw::dcraw_clear_mem(mem);
+    if (sharpenAmount > 0) SharpenBgra(img->bgra, w, h, sharpenAmount,SharpenThreshold(raw->imgdata.other.iso_speed));
     BuildHistogram(img->bgra.data(), w, h, *img);
     ExtractExif(*raw, path, img->exif);
     img->exif.width = w;

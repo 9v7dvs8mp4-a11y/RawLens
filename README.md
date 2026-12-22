@@ -1,11 +1,11 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.1.0</h1>
+<h1 align="center">RawLens 2.1.1</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-**[2.1 变更、画质测试与观鸟实测](docs/2.1.md)**　原始样片仅保存在本地。
+**[2.1.1 变更、画质测试与观鸟实测](docs/2.1.1.md)**　原始样片仅保存在本地。
 
 历史基线 2.0.5 在一台 RTX 5070 Laptop 笔记本上，**6 张约 4512 万像素的佳能 CR3，三路并发平均 578 毫秒完成整组解码，约 10.38 张/秒**。这是预热后生成共享纹理的批处理吞吐量。首次打开文件夹、屏幕呈现和按键响应时间另计。
 

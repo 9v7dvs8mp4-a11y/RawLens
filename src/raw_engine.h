@@ -6,6 +6,10 @@
 struct DecodeOptions {
     bool demosaic = true;
     int quality = 11;
+    bool noiseReduction = false;
+    int nrThreshold = 100;
+    bool sharpen = true;
+    int sharpenAmount = 60;
     int colorMode = 0;
     int tone = 1;              // 0=RawLens 场景曲线, 1=AgX（默认）
     bool cuda = true;
@@ -17,6 +21,8 @@ struct DecodeOptions {
 
     bool operator==(const DecodeOptions &o) const {
         return crxGpu==o.crxGpu && demosaic == o.demosaic && quality == o.quality &&
+               noiseReduction == o.noiseReduction && nrThreshold == o.nrThreshold &&
+               sharpen == o.sharpen && sharpenAmount == o.sharpenAmount &&
                colorMode == o.colorMode && tone == o.tone && cuda == o.cuda && lockedGain == o.lockedGain && dcp==o.dcp && xtrans == o.xtrans && interop == o.interop;
     }
     std::wstring KeySuffix() const;
@@ -115,5 +121,12 @@ void ComputeSceneHistogram(const unsigned short (*src)[4], int w, int h,
 // p50Bin 可选出参，返回中位数所在的 0..255 bin。
 float SceneGainFromHistogram(const uint32_t hist[256], uint64_t count,
                              int *p50Bin = nullptr);
+// 亮度通道捕获锐化：3x3 高通、阈值去平场、按百分比缩放。不是降噪。
+void SharpenBgra(std::vector<uint8_t> &bgra, int w, int h, int amountPct,int threshold=3);
+// Laplacian is four times the centre-to-neighbour difference. Do not
+// sharpen weak responses at elevated ISO. No change to input pixels below it.
+inline int SharpenThreshold(float iso){
+    return iso>=400.f?int(std::min(32.f,0.46f*std::sqrt(iso))):3;
+}
 // 生成面积平均缩小代理（长边不超过 maxDim），供适应窗口显示。
 bool BuildFitPreview(ImageData &img, int maxDim = 3072);

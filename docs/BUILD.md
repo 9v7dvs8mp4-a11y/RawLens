@@ -55,9 +55,9 @@ foreach ($mode in 'auto','directcompute') {
 
 [一致性测试](../tools/parity.cpp) 单独走可读回的 BGRA 输出，比较同一后端两种 CRX 路径的像素字节及场景增益。自动模式实际选择的后端以 cuda 和 dx 字段为准。[样本摘要](bench/frames.txt) 包含尺寸、ISO、解包状态与像素校验值。原片未公开，换用自己的照片可复测方法，耗时会有差异。
 
-## 2.1 合成测试
+## 2.1.1 合成测试
 
-完成主构建与 bench.ps1 后，在新建的 build/chart-test 文件夹运行以下命令。Python 3 只需标准库。脚本会在当前目录写入测试 DNG 和像素数据，请使用空目录。测试四个模式需要支持 CUDA 和 DirectCompute 的设备。
+完成主构建与 bench.ps1 后，在新建的 build/chart-test 文件夹运行以下命令。Python 3 只需标准库。脚本会在当前目录写入测试 DNG 和像素数据，请使用空目录。测试三个模式需要支持 CUDA 和 DirectCompute 的设备。
 
 ```powershell
 g++ -O3 ../../tools/score.cpp -o score.exe

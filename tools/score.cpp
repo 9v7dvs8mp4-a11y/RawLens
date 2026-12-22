@@ -8,7 +8,7 @@ P a[1024*1024],b[1024*1024];
 void read(string s,int i,P*p){FILE*f=fopen((s+to_string(i)+".bin").c_str(),"rb");if(!f)exit(2);fread(p,4,1048576,f);fclose(f);}
 double l(P&p){return .0722*p[0]+.7152*p[1]+.2126*p[2];}
 int main(){
-for(auto s:{"chart11-","chart13-","chart14-","chartdx-"}){
+for(auto s:{"chart11-","chart13-","chartdx-"}){
 read(s,0,a);printf("%s\n",s);
 for(int u=1;u<=4;u++){
 double col=0,amp=0;for(int v=0;v<4;v++){double real=0,im=0,mean=0,clr=0;int N=200*200;

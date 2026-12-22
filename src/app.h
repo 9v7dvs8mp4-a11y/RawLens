@@ -115,6 +115,7 @@ private:
     float FitZoom() const;
 
     void ToggleDemosaic();
+    void ToggleSharpen();
     void ToggleColorMode();
     void ToggleTone();
     void CycleQuality();
