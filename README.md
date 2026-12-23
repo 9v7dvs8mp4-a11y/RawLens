@@ -1,9 +1,11 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.1.2</h1>
+<h1 align="center">RawLens 2.1.4</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
+
+**[2.1.4 色调回退、CR3 解包与显存复用实测](docs/2.1.4.md)**
 
 **[2.1.2 翻图速度与逐像素验证](docs/2.1.2.md)**
 

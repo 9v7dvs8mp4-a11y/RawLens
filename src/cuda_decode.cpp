@@ -348,13 +348,27 @@ bool ImportCrx(ID3D11Texture2D*texture,CUdeviceptr dst,int left,int top,int w,in
 
 // Use a fresh, immutable-for-display texture. Only the decoder thread registers
 // and maps it. The UI never sees a CUDA-owned resource.
-std::atomic<size_t> textureBytes{0};
+// All pool operations run under g_decMu with the CUDA context current.
+// A slot has exactly one owner when no image or UI bitmap leases it.
+struct RegisteredFrame {
+    std::shared_ptr<ID3D11Texture2D> texture;
+    ID3D11Device *device;
+    int w,h;
+    void *resource;
+    int (WINAPI *unregisterFrame)(void*);
+};
+std::vector<RegisteredFrame> frames;
+void discardFrame(size_t i){
+    auto &slot=frames[i];
+    slot.unregisterFrame(slot.resource);
+    frames.erase(frames.begin()+i);
+}
 std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
                                           CUdeviceptr src,CUdeviceptr scratch) {
     auto &a=g_api;
     const size_t bytes=size_t(w)*h*4;
     const size_t budget=std::min<size_t>(1536ull<<20,(g_info.vramMB<<20)/5);
-    if(!device || bytes+textureBytes.load()>budget)return {};
+    if(!device || bytes>budget)return {};
     using Resource=void*;
     int (WINAPI *reg)(Resource*,ID3D11Resource*,unsigned)=nullptr;
     int (WINAPI *unreg)(Resource)=nullptr;
@@ -367,16 +381,35 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
        !LoadFn(a.dll,"cuGraphicsUnmapResources",unmap) ||
        !LoadFn(a.dll,"cuGraphicsSubResourceGetMappedArray",array))return {};
     GraphicsLock displayLock(GraphicsGate());
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
-    desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-    ID3D11Texture2D *texture=nullptr;
-    if(FAILED(device->CreateTexture2D(&desc,nullptr,&texture)))return {};
-    textureBytes+=bytes;
-    std::shared_ptr<ID3D11Texture2D> hold(texture,[bytes](ID3D11Texture2D*p){p->Release();textureBytes-=bytes;});
-    Resource res=nullptr;
-    if(reg(&res,texture,0))return {};
+    size_t used=0;
+    // Discard idle mismatches and excess idle frames, never live leases.
+    ID3D11Texture2D *idle=nullptr;
+    for(size_t i=frames.size(); i-- > 0;){
+        auto &slot=frames[i];
+        if(slot.texture.use_count()==1){
+            if(idle || slot.device!=device || slot.w!=w || slot.h!=h){
+                discardFrame(i);
+                continue;
+            }
+            idle=slot.texture.get();
+        }
+        used+=size_t(slot.w)*slot.h*4;
+    }
+    size_t index=0;
+    while(index<frames.size() && frames[index].texture.get()!=idle)++index;
+    if(index==frames.size()){
+        if(used+bytes>budget)return {};
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D *texture=nullptr;
+        if(FAILED(device->CreateTexture2D(&desc,nullptr,&texture)))return {};
+        std::shared_ptr<ID3D11Texture2D> hold(texture,[](ID3D11Texture2D*p){p->Release();});
+        frames.push_back({hold,device,w,h,nullptr,unreg});
+        if(reg(&frames.back().resource,texture,0)){frames.pop_back();return {};}
+    }
+    Resource res=frames[index].resource;
     bool ok=false;
     if(!map(1,&res,nullptr)){
         CudaMemcpy2D m{};
@@ -389,12 +422,24 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
            !a.cuMemcpy2D(&m);
         if(unmap(1,&res,nullptr))ok=false;
     }
-    if(unreg(res))ok=false;
-    if(!ok)return {};
-    return hold;
+    if(!ok){discardFrame(index);return {};}
+    return frames[index].texture;
 }
 
 } // namespace
+
+void ReleaseCudaFrames(bool idleOnly){
+    std::unique_lock<std::mutex> lock(g_decMu,std::defer_lock);
+    if(idleOnly){
+        if(!lock.try_lock())return;
+    }else lock.lock();
+    if(frames.empty() || g_api.cuCtxSetCurrent(g_ctx))return;
+    GraphicsLock displayLock(GraphicsGate());
+    for(size_t i=frames.size();i-- > 0;)
+        if(!idleOnly || frames[i].texture.use_count()==1)discardFrame(i);
+    g_api.cuCtxSetCurrent(nullptr);
+}
+
 
 // ---------------------------------------------------------------------------
 // 设备探测
@@ -547,6 +592,27 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     }
     size_t pitch2 = S.raw_pitch / 2;
 
+    const uint32_t filters = (uint32_t)I.filters;
+    const float iso = raw.imgdata.other.iso_speed;
+    const bool cfaCapable = !xt && iso >= 400.0f;
+    uint32_t sensorHist[1024]={};
+    // Sample host data before waiting for the shared CUDA workspace.
+    if(!CrxSensor() && cfaCapable){
+        const auto *buf=raw.imgdata.rawdata.raw_image;
+        for (int y = 1; y < H - 2; y += 11) {
+            const unsigned short *row =
+                buf + (size_t)(y + top) * pitch2 + left;
+            // For Bayer, all even columns in this row have the same phase.
+            // Sample exactly the old every-fourth pair without the skipped work.
+            if(!(FcOf(filters,y,2)&1))continue;
+            for (int x=2;x<W-3;x+=8) {
+                int d = (int)row[x + 2] - (int)row[x];
+                if (d < 0) d = -d;
+                if (d > 1023) d = 1023;
+                ++sensorHist[d];
+            }
+        }
+    }
     // 预取任务给主图让路：主图一旦进入 CUDA 阶段，预取最多等它这一轮
     // 结束，而不是继续抢占 g_decMu。等待有上限，避免异常状态下卡死。
     if (lowPriority) {
@@ -580,7 +646,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         return cancelGen && cancelGen->load() != myGen;
     };
 
-    const uint32_t filters = (uint32_t)I.filters;
     const uint32_t filters2 = filters & ~((filters & 0x55555555u) << 1);
 
     // 黑电平：adjust_bl() 后 cblack[c] = black + 原始 cblack[c]
@@ -674,7 +739,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t N = (size_t)W * H;
     size_t outBytes = (size_t)ow * oh * 4;
 
-    const float iso = raw.imgdata.other.iso_speed;
     const bool chromaStrong = iso > 3200.0f;
     const bool doChroma = iso >= 800.0f && W >= 16 && H >= 16;
     int chromaR = chromaStrong ? 6 : 4;
@@ -698,7 +762,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t oBayer = take(N * 2);
     // CFA 结构降噪的源缓冲：内核从源读、写到 bayer，避免原地滤波时同色
     // 邻点被并发改写。只在可能启用滤波的高 ISO 下预留。
-    const bool cfaCapable = !xt && iso >= 400.0f;
     size_t oCfaSrc = cfaCapable ? take(N * 2) : 0;
     size_t oOut = take(outBytes);
     size_t oShare = opt.interop ? take(outBytes) : 0;
@@ -862,7 +925,11 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     if (!gpuProf) profDump.rows = nullptr;
 
     // Match the CPU sampling grid before black subtraction.
-    uint32_t sensorHist[1024]={};
+    CUdeviceptr subInput = pBayer;
+    int subPitch = W;
+    // The final BGRA buffer is idle until display. Use it to upload the
+    // full stride in one transfer, then let k_sub write a packed Bayer plane.
+    const size_t span = size_t(H-1)*S.raw_pitch + size_t(W)*2;
     if(CrxSensor()){
         if(!ImportCrx(CrxSensor(),pBayer,left,top,W,H))return false;
         if(cfaCapable){
@@ -871,6 +938,14 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if(launch2d(g_k.sampleCfa,args,(W+7)/8,(H+10)/11)||
                a.cuMemcpyDtoH(sensorHist,pGHist,sizeof sensorHist))return false;
         }
+    }else if (!(S.raw_pitch & 1) && pitch2 >= size_t(left)+W &&
+              span <= outBytes && span/2 <= INT_MAX &&
+              size_t(top)+H <= S.raw_height) {
+        subInput = pOut;
+        subPitch = int(pitch2);
+        const auto *first = raw.imgdata.rawdata.raw_image + size_t(top)*pitch2 + left;
+        rc = a.cuMemcpyHtoD(subInput,first,span);
+        if(rc != kCudaSuccess)return failLaunch("RAW upload",rc);
     }else{
         CudaMemcpy2D m{};
         m.srcMemoryType = kMemHost;
@@ -894,8 +969,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     {
         rc = a.cuMemsetD32(pDmax, 0, 1);
         if (rc != kCudaSuccess) return failLaunch("清空 dmax 失败", rc);
-        int pitch = W, zero = 0;
-        void *args[] = {&pBayer, &pitch, &zero, &zero, &W, &H,
+        int zero = 0;
+        void *args[] = {&subInput, &subPitch, &zero, &zero, &W, &H,
                         (void *)&filters, &cb[0], &cb[1], &cb[2], &cb[3],
                         &pBayer, &pDmax,pattern};
         rc = launch2d(g_k.sub, args, W, H);
@@ -941,28 +1016,9 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     // sm[c]/sm[1] 缩放（放大倍数越高的通道噪声越大），比值限制在 0.5~2.5。
     float cfaSigR = 0.0f, cfaSigG = 0.0f, cfaSigB = 0.0f;
     {
-        const unsigned short *buf = raw.imgdata.rawdata.raw_image;
-        uint32_t hist[1024] = {0};
-        int ns = 0;
-        if(CrxSensor()){
-            memcpy(hist,sensorHist,sizeof hist);
-            for(auto n:hist)ns+=n;
-        }else if (buf && cfaCapable) {
-            for (int y = 1; y < H - 2; y += 11) {
-                const unsigned short *row =
-                    buf + (size_t)(y + top) * pitch2 + left;
-                // For Bayer, all even columns in this row have the same phase.
-                // Sample exactly the old every-fourth pair without the skipped work.
-                if(!(FcOf(filters,y,2)&1))continue;
-                for (int x=2;x<W-3;x+=8) {
-                    int d = (int)row[x + 2] - (int)row[x];
-                    if (d < 0) d = -d;
-                    if (d > 1023) d = 1023;
-                    ++hist[d];
-                    ++ns;
-                }
-            }
-        }
+        const auto &hist=sensorHist;
+        int ns=0;
+        for(auto n:hist)ns+=n;
         if (ns > 4096) {
             uint32_t target = (uint32_t)(ns / 4), acc = 0;
             int d25 = 0;

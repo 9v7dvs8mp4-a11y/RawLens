@@ -1,3 +1,4 @@
+#include "cuda_decode.h"
 #include "render.h"
 #include "raw_engine.h"
 #include <omp.h>
@@ -47,6 +48,6 @@ int wmain(int argc,wchar_t**argv){
         fflush(log);
         if(ok!=argc-1)return 5;
     }
-    fclose(log);ren.Shutdown();DestroyWindow(window);
+    fclose(log);ReleaseCudaFrames();ren.Shutdown();DestroyWindow(window);
     return 0;
 }

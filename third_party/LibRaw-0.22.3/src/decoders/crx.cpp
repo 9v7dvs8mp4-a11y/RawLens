@@ -261,6 +261,9 @@ libraw_inline uint32_t crxBitstreamGetBits(CrxBitstream *s,int bits){
   s->bitData<<=bits;s->bitsLeft-=bits;
   return result;
 }
+// For non-progressive bands reuse the unary quotient to update K.
+// Keep the ordinary reader for boundary refills and 41-zero escapes.
+template<bool predict=false>
 libraw_inline uint32_t rlRice(CrxBandParam* p){
   auto s=&p->bitStream;
   unsigned k=p->kParam;
@@ -271,11 +274,18 @@ libraw_inline uint32_t rlRice(CrxBandParam* p){
     if(z<41 && n<=unsigned(s->bitsLeft) && n<64){
       uint32_t suffix=uint32_t(s->bitData>>(64-n))&((1u<<k)-1);
       s->bitData<<=n;s->bitsLeft-=n;
-      return (z<<k)|suffix;
+      uint32_t code=(z<<k)|suffix;
+      if(predict){
+        // The non-progressive decoder clamps K to 15 after each symbol.
+        p->kParam=int(k)+(z>=3)+(z>=6)-(code<((1u<<k)>>1));
+      }
+      return code;
     }
   }
   uint32_t z=crxBitstreamGetZeros(s);
-  return z>=41?crxBitstreamGetBits(s,21):(z<<k)|crxBitstreamGetBits(s,k);
+  uint32_t code=z>=41?crxBitstreamGetBits(s,21):(z<<k)|crxBitstreamGetBits(s,k);
+  if(predict)p->kParam=int(k)+(int(code>>k)>2)+(int(code>>k)>5)-(code<((1u<<k)>>1));
+  return code;
 }
 
 libraw_inline int32_t crxPrediction(int32_t left, int32_t top, int32_t deltaH, int32_t deltaV)
@@ -329,7 +339,7 @@ libraw_inline void crxDecodeSymbolL1(CrxBandParam *param, int32_t doMedianPredic
   ++param->lineBuf1;
 }
 
-int crxDecodeLine(CrxBandParam *param)
+static libraw_inline int crxDecodeLineBody(CrxBandParam *param)
 {
   int length = param->subbandWidth;
 
@@ -395,6 +405,18 @@ int crxDecodeLine(CrxBandParam *param)
 
   return 0;
 }
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("bmi2,lzcnt"),noinline))
+static int crxDecodeLineFast(CrxBandParam *param) { return crxDecodeLineBody(param); }
+#endif
+int crxDecodeLine(CrxBandParam *param)
+{
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+  if (__builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt"))
+    return crxDecodeLineFast(param);
+#endif
+  return crxDecodeLineBody(param);
+}
 
 libraw_inline void crxDecodeSymbolL1Rounded(CrxBandParam *param, int32_t doSym = 1, int32_t doCode = 1)
 {
@@ -431,7 +453,7 @@ libraw_inline void crxDecodeSymbolL1Rounded(CrxBandParam *param, int32_t doSym =
   ++param->lineBuf1;
 }
 
-int crxDecodeLineRounded(CrxBandParam *param)
+static libraw_inline int crxDecodeLineRoundedBody(CrxBandParam *param)
 {
   int32_t valueReached = 0;
 
@@ -511,8 +533,20 @@ int crxDecodeLineRounded(CrxBandParam *param)
 
   return 0;
 }
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("bmi2,lzcnt"),noinline))
+static int crxDecodeLineRoundedFast(CrxBandParam *param) { return crxDecodeLineRoundedBody(param); }
+#endif
+int crxDecodeLineRounded(CrxBandParam *param)
+{
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+  if (__builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt"))
+    return crxDecodeLineRoundedFast(param);
+#endif
+  return crxDecodeLineRoundedBody(param);
+}
 
-int crxDecodeLineNoRefPrevLine(CrxBandParam *param)
+static libraw_inline int crxDecodeLineNoRefPrevLineBody(CrxBandParam *param)
 {
   int32_t i = 0;
 
@@ -520,9 +554,8 @@ int crxDecodeLineNoRefPrevLine(CrxBandParam *param)
   {
     if (param->lineBuf0[i + 2] | param->lineBuf0[i + 1] | param->lineBuf1[i])
     {
-      uint32_t bitCode = rlRice(param);
+      uint32_t bitCode = rlRice<true>(param);
       param->lineBuf1[i + 1] = -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
-      param->kParam = crxPredictKParameter(param->kParam, bitCode);
       if (param->lineBuf2[i + 1] - param->kParam <= 1)
       {
         if (param->kParam >= 15)
@@ -586,9 +619,8 @@ int crxDecodeLineNoRefPrevLine(CrxBandParam *param)
       }
       else
       {
-        uint32_t bitCode = rlRice(param);
+        uint32_t bitCode = rlRice<true>(param);
         param->lineBuf1[i + 1] = -(int32_t)((bitCode + 1) & 1) ^ (int32_t)((bitCode + 1) >> 1);
-        param->kParam = crxPredictKParameter(param->kParam, bitCode);
         if (param->lineBuf2[i + 1] - param->kParam <= 1)
         {
           if (param->kParam >= 15)
@@ -609,6 +641,18 @@ int crxDecodeLineNoRefPrevLine(CrxBandParam *param)
   }
 
   return 0;
+}
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+__attribute__((target("bmi2,lzcnt"),noinline))
+static int crxDecodeLineNoRefPrevLineFast(CrxBandParam *param) { return crxDecodeLineNoRefPrevLineBody(param); }
+#endif
+int crxDecodeLineNoRefPrevLine(CrxBandParam *param)
+{
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+  if (__builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt"))
+    return crxDecodeLineNoRefPrevLineFast(param);
+#endif
+  return crxDecodeLineNoRefPrevLineBody(param);
 }
 
 int crxDecodeTopLine(CrxBandParam *param)

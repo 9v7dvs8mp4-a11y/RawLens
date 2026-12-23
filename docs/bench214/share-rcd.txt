@@ -1,0 +1,7 @@
+0 q=13 cuda=1 dx=0 bytes=180489344 OK
+1 q=13 cuda=1 dx=0 bytes=180489344 OK
+2 q=13 cuda=1 dx=0 bytes=180489344 OK
+3 q=13 cuda=1 dx=0 bytes=180489344 OK
+4 q=13 cuda=1 dx=0 bytes=180489344 OK
+5 q=13 cuda=1 dx=0 bytes=178989732 OK
+6 q=13 cuda=1 dx=0 bytes=180489344 OK

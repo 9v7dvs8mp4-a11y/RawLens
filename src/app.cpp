@@ -154,6 +154,7 @@ App::~App() {
     prefetchWorker2_.Stop();
     prefetchWorker_.Stop();
     decodeWorker_.Stop();
+    ReleaseCudaFrames();
     ReleaseHistPaths();
     ReleaseGpuBitmaps();
     for (auto &kv : thumbBmps_) SafeRelease(kv.second);
@@ -1634,6 +1635,7 @@ void App::OpenPath(const std::wstring &rawPath) {
     imageKey_.clear();
     cache_.Clear();
     ReleaseGpuBitmaps();
+    ReleaseCudaFrames(true);
     ReleaseHistPaths();
     for (auto &kv : thumbBmps_) SafeRelease(kv.second);
     thumbBmps_.clear();
@@ -2552,6 +2554,7 @@ ID2D1Bitmap *App::EnsureCurrentBitmap() {
     GpuEntry &e = gpuBmps_[imageKey_];
     SafeRelease(e.bmp);
     e.bmp = bmp;
+    e.lease = image_->texture;
     e.use = ++useCounter_;
     int limit = ClampI(cfg_.gpuBitmapCache, 1, 6);
     while ((int)gpuBmps_.size() > limit) {

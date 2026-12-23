@@ -14,6 +14,7 @@ struct CudaInfo {
 
 // 探测一次（驱动 + 设备），不做上下文/模块初始化。
 const CudaInfo &GetCudaInfo();
+void ReleaseCudaFrames(bool idleOnly=false);
 
 // 对已经 open_file + unpack 的 LibRaw 执行 GPU 解码：
 // 黑电平、白平衡、AHD 去马赛克、高光混合、色彩矩阵、色调映射与 BGRA 输出。

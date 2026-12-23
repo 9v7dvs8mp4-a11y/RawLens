@@ -201,6 +201,7 @@ private:
     std::deque<std::wstring> thumbBmpLru_;
 
     struct GpuEntry {
+        std::shared_ptr<ID3D11Texture2D> lease;
         ID2D1Bitmap *bmp = nullptr;
         uint64_t use = 0;
     };
