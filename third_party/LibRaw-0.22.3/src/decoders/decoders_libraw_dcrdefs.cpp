@@ -15,13 +15,6 @@
 #include "../../internal/dcraw_defs.h"
 
 
-void LibRaw::nikon_he_load_raw()
-{
-    if(dng_version)
-    	throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT; // Never reached
-    throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
-}
-
 void LibRaw::packed_tiled_dng_load_raw()
 {
   ushort *rp;

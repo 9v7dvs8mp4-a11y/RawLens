@@ -9,7 +9,7 @@ struct MenuTest {
     static void configure(App&a){
         if(!a.cfg_.showFocus)a.Execute(App::SHOW_AF);
         if(!a.cfg_.followFocus)a.Execute(App::FOLLOW_AF);
-        a.Execute(App::BIND_ZOOM+'V');
+        a.Execute(App::CAPTURE_KEY+1);SendMessageW(a.hwnd_,WM_KEYDOWN,'V',0);
     }
     static bool fit(App&a){return a.fit_;}
     static void disable(App&a){a.Execute(App::FOLLOW_AF);}

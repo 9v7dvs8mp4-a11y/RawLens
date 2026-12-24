@@ -79,7 +79,7 @@ std::wstring LowerExt(const std::wstring &path) {
 bool IsRawExt(const std::wstring &path) {
     static const wchar_t *kExts[] = {
         L".cr3", L".cr2", L".crw", L".arw", L".srf", L".sr2", L".nef", L".nrw",
-        L".raf", L".rw2", L".raw", L".rwl", L".orf", L".pef", L".dng", L".3fr",
+        L".raf", L".rw2", L".raw", L".rwl", L".orf", L".ori", L".pef", L".dng", L".3fr",
         L".fff", L".iiq", L".mos", L".mrw", L".x3f", L".erf", L".kdc", L".dcr",
         L".srw", L".rwz", L".mef", L".srw", L".gpr", L".braw", L".ari", L".r3d"
     };

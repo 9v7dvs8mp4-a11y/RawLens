@@ -5,6 +5,7 @@ RawLens 自有代码采用 [GPL-3.0-only](LICENSE)。下列项目保留各自版
 ## 随源码提供
 
 - [LibRaw 0.22.3](https://www.libraw.org/) 提供 RAW 容器解析、元数据、解包及图像处理基础。感谢 LibRaw LLC 和所有贡献者。这里按 [LGPL 2.1](third_party/LibRaw-0.22.3/LICENSE.LGPL) 使用，保留上游 [CDDL 1.0](third_party/LibRaw-0.22.3/LICENSE.CDDL) 选项与 [版权说明](third_party/LibRaw-0.22.3/COPYRIGHT)。感谢 Dave Coffin 的 [dcraw](https://www.dechifro.org/dcraw/)、Jacek Gozdz 的 DCB 和 FBDD、Roland Karlsson 的 X3F 代码以及 Adobe DNG SDK 贡献的代码。各文件中的许可声明随源码保留。
+- 2.2.1 将 [zidage/LibRaw 的解码器](https://github.com/zidage/LibRaw/tree/57a6d51f8358af4c6bc7ec693a8d1ddeead9af4d/src/decoders) 移植至内附的 LibRaw 0.22.3。感谢 Dmitri Sotnikov、Yurun Zi、Jiang Yaogeng 与 LibRaw LLC。涉及 nikon_he、nikon_he_decoder.cpp、sony_arw6.cpp 和相关识别、机型参数与构建修改。沿用上述 LibRaw 许可与各文件原有声明。RawLens 对尼康数据范围及失败返回做了额外检查。
 - [zlib 1.3.1](https://zlib.net/) 提供压缩数据处理支持。感谢 Jean-loup Gailly 和 Mark Adler。见 [zlib 许可](third_party/zlib-1.3.1/LICENSE)。
 
 本仓库仅收录构建所用的上游源码及相关文档。与 [LibRaw 官方源码包](https://www.libraw.org/data/LibRaw-0.22.3.tar.gz) 对照，RawLens 在 2026-12-22 整理发布时标记了以下改动。

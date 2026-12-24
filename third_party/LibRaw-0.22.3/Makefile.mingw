@@ -1,3 +1,4 @@
+HE_OBJS = object/sony_arw6.o object/nikon_he_decoder.o $(patsubst src/decoders/nikon_he/%.cpp,object/%.o,$(wildcard src/decoders/nikon_he/*.cpp))
 all: library all_samples
 
 CFLAGS=-O3  -I. -w
@@ -48,7 +49,7 @@ LIB_OBJECTS= object/libraw_datastream.o object/libraw_c_api.o \
   object/read_utils.o object/curves.o object/utils_dcraw.o \
   object/colordata.o \
   object/canon_600.o  object/decoders_dcraw.o \
-  object/decoders_libraw_dcrdefs.o  object/generic.o \
+  object/decoders_libraw_dcrdefs.o $(HE_OBJS) object/generic.o \
   object/kodak_decoders.o object/dng.o object/smal.o \
   object/load_mfbacks.o \
   object/sony.o object/nikon.o object/samsung.o object/cr3_parser.o \
@@ -301,3 +302,10 @@ object/x3f_parse_process.o: src/x3f/x3f_parse_process.cpp
 	${CXX} -c -DLIBRAW_NOTHREADS  ${CFLAGS} -o object/x3f_parse_process.o src/x3f/x3f_parse_process.cpp
 object/x3f_utils_patched.o: src/x3f/x3f_utils_patched.cpp
 	${CXX} -c -DLIBRAW_NOTHREADS  ${CFLAGS} -o object/x3f_utils_patched.o src/x3f/x3f_utils_patched.cpp
+
+object/nikon_he_decoder.o: src/decoders/nikon_he_decoder.cpp
+	$(CXX) -c -DLIBRAW_NOTHREADS $(CFLAGS) -std=c++17 -o $@ $<
+object/nikon_he_%.o: src/decoders/nikon_he/nikon_he_%.cpp
+	$(CXX) -c -DLIBRAW_NOTHREADS $(CFLAGS) -std=c++17 -o $@ $<
+object/sony_arw6.o: src/decoders/sony_arw6.cpp
+	$(CXX) -c -DLIBRAW_NOTHREADS $(CFLAGS) -std=c++17 -o $@ $<

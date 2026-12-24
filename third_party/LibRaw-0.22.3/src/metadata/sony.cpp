@@ -340,6 +340,7 @@ void LibRaw::setSonyBodyFeatures(unsigned long long id) {
        LIBRAW_SONY_Tag2010i, 0x0320, 0x019f, 0x024b, 0x024c, 0x0208},
       {SonyID_ILCE_7RM4A, sbfILCE_FF,
        LIBRAW_SONY_Tag2010i, 0x0320, 0x019f, 0x024b, 0x024c, 0x0208},
+      {SonyID_ILCE_7M5, sbfILCE_FF, LIBRAW_SONY_Tag2010None, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff},
       {SonyID_ILCE_7M4, sbfILCE_FF,
        LIBRAW_SONY_Tag2010None, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff},
       {SonyID_ILCE_7RM5, sbfILCE_FF,
@@ -430,6 +431,7 @@ void LibRaw::setSonyBodyFeatures(unsigned long long id) {
     }
     break;
   case SonyID_ILCE_1:
+  case SonyID_ILCE_7M5:
   case SonyID_ILCE_7M4:
   case SonyID_ILCE_7RM5:
   case SonyID_ILCE_7SM3:

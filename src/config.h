@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include "common.h"
 
 struct Config {
@@ -16,6 +17,7 @@ struct Config {
     bool icc = true, dcp = false, crx = false, xtrans = false;
     bool showFocus=false,followFocus=false;
     int zoomKey='Z';
+    std::array<int,48> bindings = []{ std::array<int,48> a; a.fill(-1); return a; }();
     int keepKey = 'Q';
     static bool ValidKeepKey(int key);
     static std::wstring KeyLabel(int key);

@@ -255,6 +255,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == 2) {
             if (GetTickCount64() >= toastUntil_) {
+                CancelBinding();
                 toast_.clear();
                 KillTimer(hwnd_, 2);
                 toastTimer_ = false;
@@ -328,6 +329,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_LBUTTONDOWN: {
+        CancelBinding();
         mouse_.x = (float)GET_X_LPARAM(lp) * 96.0f / (float)std::max<UINT>(96, ren_.Dpi());
         mouse_.y = (float)GET_Y_LPARAM(lp) * 96.0f / (float)std::max<UINT>(96, ren_.Dpi());
         SetFocus(hwnd_);
@@ -443,29 +445,11 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_KILLFOCUS: CancelBinding(); break;
     case WM_SYSKEYDOWN:
-        if(wp!=VK_F10)break;
-        [[fallthrough]];
     case WM_KEYDOWN:
-        if(wp==VK_F10){if(!(lp&(1L<<30)))ShowMenu(6);return 0;}
-        if(GetKeyState(VK_MENU)&0x8000)return 0;
-        if(GetKeyState(VK_CONTROL)&0x8000){
-            if(wp=='Q' && !(lp&(1L<<30)))Execute(CYCLE_QUALITY);
-            return 0;
-        }
-        if(wp==WPARAM(cfg_.zoomKey)){
-            if(!(lp&(1L<<30)))Execute('Z');
-            return 0;
-        }
-        if(wp=='Z')return 0;
-        if(wp==WPARAM(cfg_.keepKey)||wp==VK_SPACE){
-            if(!(lp&(1L<<30)))Execute(KEEP_PHOTO);
-            return 0;
-        }
-        if((lp&(1L<<30)) && (wp==VK_DELETE || (wp>='A' && wp<='Z') ||
-            (wp>='0'&&wp<='5')))return 0;
-        if(wp<256)Execute(int(wp));
-        return 0;
+        if(HandleShortcut(int(wp),(lp&(1L<<30))!=0))return 0;
+        break;
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
         UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
@@ -763,7 +747,10 @@ HMENU App::BuildMenu(int group){
     HMENU menu=CreatePopupMenu();
     if(!menu)return nullptr;
     auto add=[&](int id,const std::wstring& label,bool checked=false,bool enabled=true){
-        AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0)|(enabled?0:MF_GRAYED),id,label.c_str());
+        auto text=label;
+        auto hot=ShortcutText(id);
+        if(!hot.empty())text+=L"\t"+hot;
+        AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0)|(enabled?0:MF_GRAYED),id,text.c_str());
     };
     auto line=[&](){AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
     bool file=current_>=0 && current_<(int)files_.size();
@@ -771,29 +758,29 @@ HMENU App::BuildMenu(int group){
     bool gpu=cfg_.cuda && GpuAvailable();
     switch(group){
     case 0:
-        add('O',L"打开文件夹…\tO");
+        add('O',L"打开文件夹…");
         line();
-        add(EXIT_APP,L"退出\tAlt+F4");
+        add(EXIT_APP,L"退出");
         break;
     case 1:
-        add(VK_LEFT,L"上一张\t← / ↑ / PgUp",false,current_>0);
-        add(VK_RIGHT,L"下一张\t→ / ↓ / PgDn",false,file&&current_+1<(int)files_.size());
+        add(VK_LEFT,L"上一张",false,current_>0);
+        add(VK_RIGHT,L"下一张",false,file&&current_+1<(int)files_.size());
         line();
-        add('Z',L"100% / 适应窗口\t"+Config::KeyLabel(cfg_.zoomKey),image_&&!fit_,!!image_);
-        add(VK_ADD,L"放大\t+",false,!!image_);
-        add(VK_SUBTRACT,L"缩小\t−",false,!!image_);
+        add('Z',L"100% / 适应窗口",image_&&!fit_,!!image_);
+        add(VK_ADD,L"放大",false,!!image_);
+        add(VK_SUBTRACT,L"缩小",false,!!image_);
         line();
         add(HIST,L"显示直方图",cfg_.histogram);
         add(0,L"双击切换缩放 · 滚轮缩放 · 拖动平移",false,false);
         break;
     case 2:{
         TagInfo tag=file?tags_.Get(CurrentPath()):TagInfo{};
-        add(KEEP_PHOTO,L"保留当前照片\t"+Config::KeyLabel(cfg_.keepKey)+L" / 空格",tag.keep,file);
+        add(KEEP_PHOTO,L"保留当前照片",tag.keep,file);
         line();
-        for(int i=5;i>=1;--i)add('0'+i,std::to_wstring(i)+L" 星\t"+std::to_wstring(i),tag.rating==i,file);
-        add('0',L"清除评分\t0",false,file&&tag.rating>0);
+        for(int i=5;i>=1;--i)add('0'+i,std::to_wstring(i)+L" 星",tag.rating==i,file);
+        add('0',L"清除评分",false,file&&tag.rating>0);
         line();
-        add(VK_DELETE,L"当前照片移入回收站\tDel",false,file);
+        add(VK_DELETE,L"当前照片移入回收站",false,file);
         int count=UnkeptCount();
         bool armed=bulkArmed_ && GetTickCount64()<bulkDeadline_ && !bulkTargets_.empty();
         add(BULK,(armed?L"再次确认移入回收站  ":L"未保留照片移入回收站…  ")+
@@ -802,10 +789,10 @@ HMENU App::BuildMenu(int group){
     }
     case 3:{
         add(GPU,L"GPU 解码",gpu,GpuAvailable()||cfg_.cuda);
-        add('D',L"去马赛克\tD",cfg_.demosaic);
-        add('S',L"捕获锐化\tS / N",cfg_.sharpen);
+        add('D',L"去马赛克",cfg_.demosaic);
+        add('S',L"捕获锐化",cfg_.sharpen);
         line();
-        add(CYCLE_QUALITY,L"切换去马赛克算法\tCtrl+Q",false,cfg_.demosaic);
+        add(CYCLE_QUALITY,L"切换去马赛克算法",false,cfg_.demosaic);
         for(int q:{11,13,12,4,3,2,0}){
             std::wstring name=QualityName(q);
             if(q==11 && gpu&&!PreferCuda())name=L"边缘导向  /  CPU DHT";
@@ -813,59 +800,38 @@ HMENU App::BuildMenu(int group){
             add(QUALITY+q,name,cfg_.demosaicQuality==q,cfg_.demosaic&&(q!=13||(gpu&&PreferCuda())));
         }
         line();
-        add('U',L"CR3 显存直连（实验）\tU",gpu&&cfg_.crx,gpu&&bool(ComputeDevice()));
-        add('X',L"X-Trans GPU（实验）\tX",gpu&&cfg_.xtrans,gpu);
+        add('U',L"CR3 显存直连（实验）",gpu&&cfg_.crx,gpu&&bool(ComputeDevice()));
+        add('X',L"X-Trans GPU（实验）",gpu&&cfg_.xtrans,gpu);
         break;
     }
     case 4:
         add(AGX,L"AgX",cfg_.tone==1);
         add(CURVE,L"RawLens 曲线",cfg_.tone==0);
-        add('T',L"切换色调映射\tT");
-        add('L',L"锁定当前 AgX 增益\tL",lockedGain_!=0,lockedGain_||(ready&&cfg_.tone==1&&!image_->cfa));
+        add('T',L"切换色调映射");
+        add('L',L"锁定当前 AgX 增益",lockedGain_!=0,lockedGain_||(ready&&cfg_.tone==1&&!image_->cfa));
         line();
         add(CAMERA,L"内置相机矩阵",cfg_.colorMode==0);
         add(EMBEDDED,L"优先嵌入矩阵",cfg_.colorMode==1);
-        add('C',L"切换相机矩阵\tC");
-        add('P',L"优先本机 Adobe Standard DCP\tP",cfg_.dcp,cfg_.tone==1);
+        add('C',L"切换相机矩阵");
+        add('P',L"优先本机 Adobe Standard DCP",cfg_.dcp,cfg_.tone==1);
         line();
-        add('I',L"使用显示器 ICC 配置\tI",cfg_.icc);
+        add('I',L"使用显示器 ICC 配置",cfg_.icc);
         break;
     case 5:
         {
             HMENU keys=CreatePopupMenu();
-            auto option=[&](int key){
-                if(!Config::ValidKeepKey(key)||key==cfg_.zoomKey)return;
-                auto name=Config::KeyLabel(key);
-                if(key=='Q')name+=L"  （默认）";
-                AppendMenuW(keys,MF_STRING|(cfg_.keepKey==key?MF_CHECKED:0),BIND_KEEP+key,name.c_str());
-            };
-            option('Q');
+            const wchar_t* groups[]={L"查看与翻图",L"筛选与评分",L"解码与色彩",L"文件与菜单"};
+            for(int g=0;g<4;g++){
+                HMENU sub=CreatePopupMenu();
+                for(int i=0;i<countKeys;i++)if(shortcuts[i].group==g){
+                    auto label=std::wstring(shortcuts[i].name)+L"\t"+Config::KeyLabel(KeyAt(i));
+                    AppendMenuW(sub,MF_STRING,CAPTURE_KEY+i,label.c_str());
+                }
+                AppendMenuW(keys,MF_POPUP,UINT_PTR(sub),groups[g]);
+            }
             AppendMenuW(keys,MF_SEPARATOR,0,nullptr);
-            for(int k='A';k<='Z';++k)if(k!='Q')option(k);
-            AppendMenuW(keys,MF_SEPARATOR,0,nullptr);
-            for(int k='6';k<='9';++k)option(k);
-            HMENU fn=CreatePopupMenu();
-            for(int k=VK_F1;k<=VK_F12;++k)if(Config::ValidKeepKey(k)&&k!=cfg_.zoomKey)
-                AppendMenuW(fn,MF_STRING|(cfg_.keepKey==k?MF_CHECKED:0),BIND_KEEP+k,Config::KeyLabel(k).c_str());
-            AppendMenuW(keys,MF_POPUP,UINT_PTR(fn),L"功能键");
-            std::wstring label=L"保留照片快捷键    "+Config::KeyLabel(cfg_.keepKey);
-            AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),label.c_str());
-            line();
-        }
-        {
-            HMENU keys=CreatePopupMenu();
-            auto option=[&](int k){
-                if(k!='Z' && (!Config::ValidKeepKey(k)||k==cfg_.keepKey))return;
-                auto label=Config::KeyLabel(k);
-                if(k=='Z')label+=L" （默认）";
-                AppendMenuW(keys,MF_STRING|(cfg_.zoomKey==k?MF_CHECKED:0),BIND_ZOOM+k,label.c_str());
-            };
-            option('Z');
-            for(int k='A';k<'Z';++k)option(k);
-            for(int k='6';k<='9';++k)option(k);
-            for(int k=VK_F1;k<=VK_F12;++k)option(k);
-            auto label=L"100% / 适应窗口快捷键    "+Config::KeyLabel(cfg_.zoomKey);
-            AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),label.c_str());
+            AppendMenuW(keys,MF_STRING,RESET_KEYS,L"恢复默认快捷键");
+            AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),L"自定义快捷键");
         }
         add(SHOW_AF,L"显示对焦点",cfg_.showFocus);
         add(FOLLOW_AF,L"放大后翻图跟随对焦点（100%）",cfg_.followFocus);
@@ -906,20 +872,69 @@ void App::ShowMenu(int group){
     if(cmd && original==CurrentPath())Execute(cmd);
 }
 
-void App::Execute(int cmd){
-    if(cmd>=BIND_ZOOM){
-        int k=cmd-BIND_ZOOM;
-        if((k=='Z'||Config::ValidKeepKey(k)) && k!=cfg_.keepKey){
-            cfg_.zoomKey=k;SaveConfig();Toast(L"缩放切换键已设为 "+Config::KeyLabel(k));
+int App::KeyAt(int i)const{
+    if(cfg_.bindings[i]>=0)return cfg_.bindings[i];
+    return i==0?cfg_.keepKey:i==1?cfg_.zoomKey:shortcuts[i].initial;
+}
+std::wstring App::ShortcutText(int cmd,bool first)const{
+    std::wstring names;
+    for(int i=0;i<countKeys;i++)if(shortcuts[i].command==cmd && KeyAt(i)){
+        if(!names.empty())names+=L" / ";
+        names+=Config::KeyLabel(KeyAt(i));
+        if(first)break;
+    }
+    return names;
+}
+void App::CancelBinding(){
+    if(captureSlot_<0)return;
+    captureSlot_=-1;
+    toastUntil_=0;
+    InvalidateRect(hwnd_,nullptr,FALSE);
+}
+bool App::HandleShortcut(int key,bool repeat){
+    if(key==VK_SHIFT||key==VK_CONTROL||key==VK_MENU||key==VK_LWIN||key==VK_RWIN)
+        return captureSlot_>=0;
+    if(GetKeyState(VK_LWIN)<0 || GetKeyState(VK_RWIN)<0)return false;
+    int chord=key|(GetKeyState(VK_CONTROL)<0?Ctrl:0)|(GetKeyState(VK_SHIFT)<0?Shift:0)|(GetKeyState(VK_MENU)<0?Alt:0);
+    if(captureSlot_>=0){
+        if(repeat)return true;
+        int slot=captureSlot_;
+        CancelBinding();
+        if(key==VK_ESCAPE){Toast(L"已取消设置");return true;}
+        if(key==VK_PROCESSKEY || key==VK_PACKET || key<=0 || key>254){Toast(L"该按键不可用");return true;}
+        for(int i=0;i<countKeys;i++)if(slot!=i && KeyAt(i)==chord){
+            auto msg=Config::KeyLabel(chord)+L" 已用于「"+shortcuts[i].name+L"」。是否交换两个功能的快捷键？";
+            if(MessageBoxW(hwnd_,msg.c_str(),L"快捷键冲突",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)return true;
+            cfg_.bindings[i]=KeyAt(slot);
+            break;
         }
-        return;
-    }
-    if(cmd>=BIND_KEEP && cmd-BIND_KEEP!=cfg_.zoomKey && Config::ValidKeepKey(cmd-BIND_KEEP)){
-        cfg_.keepKey=cmd-BIND_KEEP;
+        cfg_.bindings[slot]=chord;
         SaveConfig();
-        Toast(L"保留照片快捷键已设为 "+Config::KeyLabel(cfg_.keepKey));
+        Toast(std::wstring(shortcuts[slot].name)+L"    "+Config::KeyLabel(chord));
+        return true;
+    }
+    for(int i=0;i<countKeys;i++)if(KeyAt(i)==chord){
+        auto cmd=shortcuts[i].command;
+        if(!repeat||cmd==VK_LEFT||cmd==VK_RIGHT||cmd==VK_ADD||cmd==VK_SUBTRACT)Execute(cmd);
+        return true;
+    }
+    // A physical + often requires Shift on the main keyboard.
+    if(chord==(Shift|VK_OEM_PLUS) && KeyAt(9)==VK_OEM_PLUS){Execute(VK_ADD);return true;}
+    // Handle the system default even when Exit was reassigned.
+    return chord==(Alt|VK_F4);
+}
+
+void App::Execute(int cmd){
+    if(cmd>=CAPTURE_KEY && cmd<CAPTURE_KEY+countKeys){
+        Toast(std::wstring(L"请按下新快捷键 · ")+shortcuts[cmd-CAPTURE_KEY].name+L"  （Esc 取消）",30000);
+        captureSlot_=cmd-CAPTURE_KEY;
         return;
     }
+    if(cmd==RESET_KEYS){
+        cfg_.bindings.fill(-1);cfg_.keepKey='Q';cfg_.zoomKey='Z';
+        SaveConfig();Toast(L"已恢复默认快捷键");return;
+    }
+    if(cmd==OPEN_MENUS){ShowMenu(6);return;}
     if(cmd>=QUALITY && cmd<=QUALITY+13){SetQuality(cmd-QUALITY);return;}
     switch(cmd){
     case SHOW_AF:
@@ -996,7 +1011,7 @@ void App::Execute(int cmd){
                 Toast(L"请等待 AgX 主图解码完成");return;
             }
             lockedGain_=ClampI(int(image_->sceneGain*1024+.5f),1024,8192);
-            Toast(L"已锁定 AgX 增益，再按 L 解锁");
+            Toast(L"已锁定 AgX 增益，再按 "+ShortcutText('L')+L" 解锁");
         }
         ReloadCurrent();return;
     }
@@ -1435,9 +1450,9 @@ void App::PaintPanel(int unkept) {
     std::wstring bulkLabel = armed ? L"确认移入回收站" : L"删除全部未保留";
     bulkLabel += L"（" + FormatInt(armed ? int(bulkTargets_.size()) : unkept) + L" 张）";
     action(layout_.bulk, HOT_BULK, bulkLabel, theme.red, unkept > 0, armed);
-    action(layout_.keep, HOT_KEEP, (tag.keep ? L"取消保留  " : L"保留图片  ") + Config::KeyLabel(cfg_.keepKey),
+    action(layout_.keep, HOT_KEEP, (tag.keep ? L"取消保留  " : L"保留图片  ") + ShortcutText(KEEP_PHOTO,true),
            theme.green, current_ >= 0, tag.keep);
-    action(layout_.remove, HOT_DELETE, L"删除照片  Del", theme.red, current_ >= 0, false);
+    action(layout_.remove, HOT_DELETE, L"删除照片  "+ShortcutText(VK_DELETE,true), theme.red, current_ >= 0, false);
 }
 
 void App::PaintPanelMeta() {
@@ -2303,7 +2318,7 @@ void App::ToggleGpu() {
     else if(!cfg_.demosaic||cfg_.noiseReduction||
             (cfg_.demosaicQuality!=11&&(!PreferCuda()||
              (cfg_.demosaicQuality!=3&&cfg_.demosaicQuality!=13))))
-        Toast(L"GPU 解码已启用，当前选项使用 CPU，按 Ctrl+Q 切换算法");
+        Toast(L"GPU 解码已启用，当前选项使用 CPU，可在解码菜单切换算法");
     else Toast(L"GPU 解码已启用 · "+(PreferCuda()?GetCudaInfo().name:ComputeName()));
     ReloadCurrent();
 }
@@ -2570,6 +2585,7 @@ void App::SetRating(int r) {
 }
 
 void App::Toast(const std::wstring &s, int ms) {
+    if(captureSlot_>=0)return;
     toast_ = s;
     toastUntil_ = GetTickCount64() + (ULONGLONG)std::max(300, ms);
     if (!toastTimer_) {

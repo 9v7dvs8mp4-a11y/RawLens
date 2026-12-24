@@ -57,7 +57,33 @@ private:
     };
 
     enum Command { GPU=300, BULK, HIST, AUTO_HW, RESET, INFO, PREFETCH, EXIT_APP,
-                   AGX, CURVE, CAMERA, EMBEDDED, KEEP_PHOTO, CYCLE_QUALITY, SHOW_AF, FOLLOW_AF, QUALITY=400, BIND_KEEP=500, BIND_ZOOM=800 };
+                   AGX, CURVE, CAMERA, EMBEDDED, KEEP_PHOTO, CYCLE_QUALITY, SHOW_AF, FOLLOW_AF, OPEN_MENUS, RESET_KEYS, QUALITY=400, CAPTURE_KEY=1000 };
+    // Append only. Slot numbers are persisted in the INI file.
+    struct Binding {int command; int initial; const wchar_t* name; int group;};
+    static constexpr int Ctrl=256, Shift=512, Alt=1024;
+    static constexpr Binding shortcuts[]={
+     {KEEP_PHOTO,'Q',L"保留 / 取消保留",1},{'Z','Z',L"100% / 适应窗口",0},
+     {VK_LEFT,VK_LEFT,L"上一张",0},{VK_LEFT,VK_UP,L"上一张 · 备用 1",0},{VK_LEFT,VK_PRIOR,L"上一张 · 备用 2",0},
+     {VK_RIGHT,VK_RIGHT,L"下一张",0},{VK_RIGHT,VK_DOWN,L"下一张 · 备用 1",0},{VK_RIGHT,VK_NEXT,L"下一张 · 备用 2",0},
+     {'F','F',L"适应窗口",0},{VK_ADD,VK_OEM_PLUS,L"放大",0},{VK_SUBTRACT,VK_OEM_MINUS,L"缩小",0},
+     {VK_ADD,VK_ADD,L"放大 · 备用",0},{VK_SUBTRACT,VK_SUBTRACT,L"缩小 · 备用",0},
+     {KEEP_PHOTO,VK_SPACE,L"保留 · 备用",1},{VK_DELETE,VK_DELETE,L"移入回收站",1},
+     {'0','0',L"清除评分",1},{'1','1',L"1 星",1},{'2','2',L"2 星",1},{'3','3',L"3 星",1},{'4','4',L"4 星",1},{'5','5',L"5 星",1},
+     {'D','D',L"去马赛克",2},{'S','S',L"捕获锐化",2},{'S','N',L"锐化 · 备用",2},
+     {CYCLE_QUALITY,Ctrl|'Q',L"切换算法",2},{'U','U',L"CR3 显存直连",2},{'X','X',L"X-Trans GPU",2},
+     {'I','I',L"显示器 ICC",2},{'P','P',L"相机 DCP",2},{'L','L',L"锁定 AgX 增益",2},
+     {'C','C',L"切换相机矩阵",2},{'T','T',L"切换色调",2},
+     {'O','O',L"打开文件夹",3},{OPEN_MENUS,VK_F10,L"打开菜单",3},{EXIT_APP,Alt|VK_F4,L"退出",3},
+     {GPU,0,L"GPU 解码",2},{SHOW_AF,0,L"显示对焦点",0},{FOLLOW_AF,0,L"焦点跟随",0},
+     {HIST,0,L"显示直方图",0},{PREFETCH,0,L"预取相邻照片",3},{BULK,0,L"删除全部未保留（两次确认）",1}
+    };
+    static constexpr int countKeys=sizeof(shortcuts)/sizeof(shortcuts[0]);
+    int captureSlot_=-1;
+    int KeyAt(int i) const;
+    std::wstring ShortcutText(int cmd,bool first=false) const;
+    bool HandleShortcut(int key,bool repeat);
+    void CancelBinding();
+    static_assert(countKeys<=48);
     void ConfigureHardware();
     void RestoreSettings(bool all);
     void ShowHardware();

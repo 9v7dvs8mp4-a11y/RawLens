@@ -33,7 +33,17 @@ bool Config::ValidKeepKey(int key) {
 }
 
 std::wstring Config::KeyLabel(int key) {
-    return key >= VK_F1 ? L"F" + std::to_wstring(key - VK_F1 + 1) : std::wstring(1, wchar_t(key));
+    if(!key)return L"未分配";
+    std::wstring name;
+    if(key&256)name+=L"Ctrl+";
+    if(key&512)name+=L"Shift+";
+    if(key&1024)name+=L"Alt+";
+    int vk=key&255;
+    LONG code=MapVirtualKeyW(vk,MAPVK_VK_TO_VSC)<<16;
+    if((vk>=VK_PRIOR&&vk<=VK_DOWN)||vk==VK_INSERT||vk==VK_DELETE||vk==VK_DIVIDE)code|=1<<24;
+    wchar_t buf[64]{};
+    if(code && GetKeyNameTextW(code,buf,64))return name+buf;
+    return name+L"VK "+std::to_wstring(vk);
 }
 
 void Config::Load(const std::wstring &p) {
@@ -71,6 +81,10 @@ void Config::Load(const std::wstring &p) {
     if (tone < 0 || tone > 1) tone = 1;
     cuda = ReadInt(L"decode", L"cuda", cuda ? 1 : 0, p) != 0;
     autoHardware = ReadInt(L"decode", L"autoHardware", cuda ? 1 : 0, p) != 0;
+    for(size_t i=0;i<bindings.size();++i){
+        int k=ReadInt(L"bindings",std::to_wstring(i).c_str(),-1,p);
+        bindings[i]=(k>=0&&k<2048)?k:-1;
+    }
     showFocus=ReadInt(L"ui",L"showFocus",0,p)!=0;
     followFocus=ReadInt(L"ui",L"followFocus",0,p)!=0;
     zoomKey=ReadInt(L"shortcuts",L"focusZoom",'Z',p);
@@ -114,6 +128,11 @@ static void WriteInt(const wchar_t *sec, const wchar_t *key, int v, const std::w
 }
 
 void Config::Save(const std::wstring &p) const {
+    for(size_t i=0;i<bindings.size();++i){
+        auto id=std::to_wstring(i);
+        if(ReadInt(L"bindings",id.c_str(),-1,p)!=bindings[i])
+            WriteInt(L"bindings",id.c_str(),bindings[i],p);
+    }
     WriteInt(L"shortcuts", L"keep", keepKey, p);
     WriteInt(L"cache", L"limitMB", cacheMB, p);
     WriteInt(L"cache", L"version", 3, p);

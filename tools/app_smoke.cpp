@@ -129,16 +129,32 @@ struct MenuTest {
         key('Q');
         HMENU settings=a.BuildMenu(5);
         HMENU keys=GetSubMenu(settings,0);
-        if(!keys||GetMenuState(keys,App::BIND_KEEP+'K',MF_BYCOMMAND)==UINT(-1)||
-           GetMenuState(keys,App::BIND_KEEP+'D',MF_BYCOMMAND)!=UINT(-1))return 33;
+        if(!keys||!GetSubMenu(keys,0))return 33;
         DestroyMenu(settings);
-        a.Execute(App::BIND_KEEP+'K');
+        for(int i=0;i<App::countKeys;i++){
+            a.Execute(App::CAPTURE_KEY+i);key(VK_F12);
+            if(a.KeyAt(i)!=VK_F12||a.captureSlot_>=0)return 39;
+            a.Execute(App::RESET_KEYS);
+            if(a.KeyAt(i)!=App::shortcuts[i].initial)return 40;
+        }
+        BYTE keysBefore[256],withCtrl[256];
+        GetKeyboardState(keysBefore);memcpy(withCtrl,keysBefore,sizeof withCtrl);
+        withCtrl[VK_CONTROL]=0x80;SetKeyboardState(withCtrl);
+        a.Execute(App::CAPTURE_KEY+2);key(VK_CONTROL);key('B');
+        SetKeyboardState(keysBefore);
+        if(a.KeyAt(2)!=(App::Ctrl|'B'))return 41;
+        a.Execute(App::RESET_KEYS);
+        a.Execute(App::CAPTURE_KEY+2);key(VK_ESCAPE);
+        if(a.KeyAt(2)!=VK_LEFT||a.captureSlot_>=0)return 37;
+        a.Execute(App::CAPTURE_KEY+2);key('J');
+        if(a.KeyAt(2)!='J')return 38;
+        a.Execute(App::CAPTURE_KEY);key('K');
         Config loaded;loaded.Load(a.configPath_);
         key('Q');
-        if(loaded.keepKey!='K'||a.tags_.Get(path).keep||c.demosaicQuality!=quality)return 34;
+        if(loaded.bindings[0]!='K'||a.tags_.Get(path).keep||c.demosaicQuality!=quality)return 34;
         key('K');key(VK_SPACE);
         if(a.tags_.Get(path).keep)return 35;
-        a.Execute(App::BIND_KEEP+VK_F8);
+        a.Execute(App::CAPTURE_KEY);key(VK_F8);
         key(VK_F8);
         if(!a.tags_.Get(path).keep)return 36;
         a.Execute('4');a.Execute(App::HIST);

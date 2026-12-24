@@ -1,9 +1,13 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.2.0</h1>
+<h1 align="center">RawLens 2.2.1</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
+
+**[2.2.1 新机型兼容性、快捷键与测速](docs/2.2.1.md)**
+
+从「设置 → 自定义快捷键」选择功能，按下新键即可保存。下表列出默认按键。
 
 **[2.2.0 对焦点与缩放使用说明](docs/2.2.0.md)**
 
@@ -26,7 +30,7 @@
 
 ## 从整组连拍找到一张好照片
 
-| 操作 | 快捷键 | 用途 |
+| 操作 | 默认快捷键 | 用途 |
 | --- | --- | --- |
 | 打开文件夹、前后翻图 | O、← / → | 在胶片条中定位照片，查看直方图、EXIF 和解码信息 |
 | 检查细节 | Z（可自定义） | 在实际像素和适应窗口之间切换，拖动画面检查焦点 |

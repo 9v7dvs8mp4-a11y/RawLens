@@ -382,6 +382,7 @@ void LibRaw::GetNormalizedModel()
       { SonyID_ILME_FX3,       "ILME-FX3"},
       { SonyID_ILCE_7RM3A,     "ILCE-7RM3A"},
       { SonyID_ILCE_7RM4A,     "ILCE-7RM4A"},
+      { SonyID_ILCE_7M5, "ILCE-7M5"},
       { SonyID_ILCE_7M4,       "ILCE-7M4"},
 
 // Sony ZV-1F doesn't save raw

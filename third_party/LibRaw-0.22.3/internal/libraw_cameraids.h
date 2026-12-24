@@ -331,6 +331,7 @@ it under the terms of the one of two licenses as you choose:
 #define SonyID_ILME_FX3         0x181ULL
 #define SonyID_ILCE_7RM3A       0x182ULL
 #define SonyID_ILCE_7RM4A       0x183ULL
+#define SonyID_ILCE_7M5 0x197ULL
 #define SonyID_ILCE_7M4         0x184ULL
 #define SonyID_ILCE_7RM5        0x186ULL
 #define SonyID_ILME_FX30        0x187ULL
