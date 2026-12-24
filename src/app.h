@@ -57,7 +57,7 @@ private:
     };
 
     enum Command { GPU=300, BULK, HIST, AUTO_HW, RESET, INFO, PREFETCH, EXIT_APP,
-                   AGX, CURVE, CAMERA, EMBEDDED, KEEP_PHOTO, CYCLE_QUALITY, QUALITY=400, BIND_KEEP=500 };
+                   AGX, CURVE, CAMERA, EMBEDDED, KEEP_PHOTO, CYCLE_QUALITY, SHOW_AF, FOLLOW_AF, QUALITY=400, BIND_KEEP=500, BIND_ZOOM=800 };
     void ConfigureHardware();
     void RestoreSettings(bool all);
     void ShowHardware();

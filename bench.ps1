@@ -8,5 +8,5 @@ Invoke-Compile ($base+@('-c','src/app.cpp','src/workers.cpp'))
 & windres src/version.rc -O coff -o build/version.o
 if($LASTEXITCODE){throw 'windres failed'}
 $all=@('build/version.o','app.o','render.o','workers.o')+$link
-foreach($tool in 'flip_test','app_smoke'){Invoke-Compile ($base+@("tools/$tool.cpp")+$all+@('-o',"build/$tool.exe"))}
+foreach($tool in 'flip_test','focus_test','app_smoke'){Invoke-Compile ($base+@("tools/$tool.cpp")+$all+@('-o',"build/$tool.exe"))}
 Invoke-Compile ($base+@('tools/compare.cpp','render.o')+$link+@('-o','build/compare.exe'))

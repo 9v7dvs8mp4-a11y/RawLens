@@ -14,6 +14,8 @@ struct Config {
     bool cuda = true;          // Legacy INI key controls CUDA and DirectCompute
     bool autoHardware = true;
     bool icc = true, dcp = false, crx = false, xtrans = false;
+    bool showFocus=false,followFocus=false;
+    int zoomKey='Z';
     int keepKey = 'Q';
     static bool ValidKeepKey(int key);
     static std::wstring KeyLabel(int key);

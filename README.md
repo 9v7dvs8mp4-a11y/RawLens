@@ -1,11 +1,13 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.1.4</h1>
+<h1 align="center">RawLens 2.2.0</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-**[下载 Windows x64 程序](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.1.4/RawLens-2.1.4.exe)** · [发布说明](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/tag/v2.1.4) · [源码包](https://github.com/9v7dvs8mp4-a11y/RawLens/archive/refs/tags/v2.1.4.zip)
+**[2.2.0 对焦点与缩放使用说明](docs/2.2.0.md)**
+
+在设置中可分别开启对焦点显示和放大后跟随。按 Z 在 100% 和适应窗口间切换。机内 JPEG 预览会在侧栏标明。
 
 ## 从 2.0.5 升级到 2.1.4
 
@@ -27,7 +29,7 @@
 | 操作 | 快捷键 | 用途 |
 | --- | --- | --- |
 | 打开文件夹、前后翻图 | O、← / → | 在胶片条中定位照片，查看直方图、EXIF 和解码信息 |
-| 检查细节 | Z / F | 在实际像素和适应窗口之间切换，拖动画面检查焦点 |
+| 检查细节 | Z（可自定义） | 在实际像素和适应窗口之间切换，拖动画面检查焦点 |
 | 比较同组曝光 | L | 在 AgX 模式锁定当前增益，便于观察连拍之间的亮度差异 |
 | 保留、评分 | Q 或空格、1–5、0 | 切换保留标记、打星、清除评分，保留键可自定义 |
 | 清理 | Del | 将当前照片移入回收站 |

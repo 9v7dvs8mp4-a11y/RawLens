@@ -1,3 +1,4 @@
+#include "focus.h"
 #include "raw_engine.h"
 #include "dcp.h"
 #include "cuda_decode.h"
@@ -114,7 +115,7 @@ static std::wstring JoinNonEmpty(const std::wstring &a, const std::wstring &b) {
     return a + L" " + b;
 }
 
-static void ExtractExif(LibRaw &raw, const std::wstring &path, ExifInfo &e) {
+static void ExtractExif(LibRaw &raw, const std::wstring &path, ExifInfo &e,const FocusExtras& extra={}) {
     const auto &I = raw.imgdata.idata;
     const auto &O = raw.imgdata.other;
     const auto &C = raw.imgdata.color;
@@ -122,6 +123,7 @@ static void ExtractExif(LibRaw &raw, const std::wstring &path, ExifInfo &e) {
     const auto &L = raw.imgdata.lens;
     const auto &SI = raw.imgdata.shootinginfo;
 
+    ReadFocus(raw.imgdata,e,path,extra);
     e.fileName = FileNameOf(path);
     e.folder = ParentDir(path);
     e.ext = LowerExt(path);
@@ -1598,7 +1600,10 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
                    bool lowPriority) {
     err.clear();
     out.reset();
+    FocusExtras extra;
     auto raw = std::make_unique<LibRaw>();
+    if(path.size()>4 && !_wcsicmp(path.c_str()+path.size()-4,L".arw"))
+        raw->set_makernotes_handler(FocusExtras::note,&extra);
     auto &P = raw->imgdata.params;
     P.output_bps = 16;
     P.output_color = opt.tone == 1 ? 8 : 1; // linear Rec.2020 before AgX
@@ -1660,6 +1665,31 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     EndCrx();
     omp_set_num_threads(priorThreads);
     double t2 = NowMs();
+    // Unsupported Nikon compression can still contain a full size JPEG.
+    // unpack() recycles metadata on failure, so open the container again.
+    if(r==LIBRAW_FILE_UNSUPPORTED && path.size()>4 && !_wcsicmp(path.c_str()+path.size()-4,L".nef") && (!cancelGen || cancelGen->load()==myGen)){
+        auto preview=std::make_unique<LibRaw>();
+        if(!preview->open_file(path.c_str()) && !preview->unpack_thumb()){
+            auto &t=preview->imgdata.thumbnail;
+            int w=0,h=0;
+            std::vector<uint32_t> pixels;
+            if(t.tformat==LIBRAW_THUMBNAIL_JPEG && WicDecodeMemory(
+                    (const uint8_t*)t.thumb,t.tlength,pixels,w,h,err)){
+                ApplyFlipThumb(pixels,w,h,preview->imgdata.sizes.flip);
+                auto frame=std::make_shared<ImageData>();
+                ExtractExif(*preview,path,frame->exif);
+                frame->exif.embeddedPreview=true;
+                frame->w=frame->exif.width=w;frame->h=frame->exif.height=h;
+                frame->bgra.resize(pixels.size()*4);
+                memcpy(frame->bgra.data(),pixels.data(),frame->bgra.size());
+                BuildHistogram(frame->bgra.data(),w,h,*frame);
+                frame->totalMs=NowMs()-t0;
+                if(cancelGen && cancelGen->load()!=myGen){err=L"cancelled";return false;}
+                out=std::move(frame);
+                return true;
+            }
+        }
+    }
     if (r != LIBRAW_SUCCESS) {
         err = std::wstring(L"RAW 解包失败: ") + WidenUtf8(libraw_strerror(r));
         return false;
@@ -1712,7 +1742,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
             // CudaDecodeRaw 会用自己的 ImageData 替换 img，这里补回解析/解包耗时。
             img->openMs = t1 - t0;
             img->unpackMs = t2 - t1; img->crxGpu=CrxGpuUsed(); img->residentBayer=CrxSensor()!=nullptr;
-            ExtractExif(*raw, path, img->exif);
+            ExtractExif(*raw, path, img->exif,extra);
             img->exif.width = img->w;
             img->exif.height = img->h;
             img->dualProfile = dual;
@@ -1762,7 +1792,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     // 并用百分位白点 + 柔性高光肩部避免溢出。
     if (BuildDisplayDirect(*raw, sharpenAmount, opt.tone, opt.lockedGain, correction, img, err)) {
         double t4 = NowMs();
-        ExtractExif(*raw, path, img->exif);
+        ExtractExif(*raw, path, img->exif,extra);
         img->exif.width = img->w;
         img->exif.height = img->h;
         img->quality = P.user_qual;
@@ -1831,7 +1861,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     LibRaw::dcraw_clear_mem(mem);
     if (sharpenAmount > 0) SharpenBgra(img->bgra, w, h, sharpenAmount,SharpenThreshold(raw->imgdata.other.iso_speed));
     BuildHistogram(img->bgra.data(), w, h, *img);
-    ExtractExif(*raw, path, img->exif);
+    ExtractExif(*raw, path, img->exif,extra);
     img->exif.width = w;
     img->exif.height = h;
     img->quality = P.user_qual;

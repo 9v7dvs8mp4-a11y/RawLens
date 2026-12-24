@@ -453,6 +453,11 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if(wp=='Q' && !(lp&(1L<<30)))Execute(CYCLE_QUALITY);
             return 0;
         }
+        if(wp==WPARAM(cfg_.zoomKey)){
+            if(!(lp&(1L<<30)))Execute('Z');
+            return 0;
+        }
+        if(wp=='Z')return 0;
         if(wp==WPARAM(cfg_.keepKey)||wp==VK_SPACE){
             if(!(lp&(1L<<30)))Execute(KEEP_PHOTO);
             return 0;
@@ -774,8 +779,7 @@ HMENU App::BuildMenu(int group){
         add(VK_LEFT,L"上一张\t← / ↑ / PgUp",false,current_>0);
         add(VK_RIGHT,L"下一张\t→ / ↓ / PgDn",false,file&&current_+1<(int)files_.size());
         line();
-        add('F',L"适应窗口\tF",image_&&fit_,!!image_);
-        add('Z',L"实际像素  100%\tZ",image_&&!fit_&&ZoomPercent(zoom_,ren_.Dpi())==L"100%",!!image_);
+        add('Z',L"100% / 适应窗口\t"+Config::KeyLabel(cfg_.zoomKey),image_&&!fit_,!!image_);
         add(VK_ADD,L"放大\t+",false,!!image_);
         add(VK_SUBTRACT,L"缩小\t−",false,!!image_);
         line();
@@ -830,7 +834,7 @@ HMENU App::BuildMenu(int group){
         {
             HMENU keys=CreatePopupMenu();
             auto option=[&](int key){
-                if(!Config::ValidKeepKey(key))return;
+                if(!Config::ValidKeepKey(key)||key==cfg_.zoomKey)return;
                 auto name=Config::KeyLabel(key);
                 if(key=='Q')name+=L"  （默认）";
                 AppendMenuW(keys,MF_STRING|(cfg_.keepKey==key?MF_CHECKED:0),BIND_KEEP+key,name.c_str());
@@ -841,13 +845,31 @@ HMENU App::BuildMenu(int group){
             AppendMenuW(keys,MF_SEPARATOR,0,nullptr);
             for(int k='6';k<='9';++k)option(k);
             HMENU fn=CreatePopupMenu();
-            for(int k=VK_F1;k<=VK_F12;++k)if(Config::ValidKeepKey(k))
+            for(int k=VK_F1;k<=VK_F12;++k)if(Config::ValidKeepKey(k)&&k!=cfg_.zoomKey)
                 AppendMenuW(fn,MF_STRING|(cfg_.keepKey==k?MF_CHECKED:0),BIND_KEEP+k,Config::KeyLabel(k).c_str());
             AppendMenuW(keys,MF_POPUP,UINT_PTR(fn),L"功能键");
             std::wstring label=L"保留照片快捷键    "+Config::KeyLabel(cfg_.keepKey);
             AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),label.c_str());
             line();
         }
+        {
+            HMENU keys=CreatePopupMenu();
+            auto option=[&](int k){
+                if(k!='Z' && (!Config::ValidKeepKey(k)||k==cfg_.keepKey))return;
+                auto label=Config::KeyLabel(k);
+                if(k=='Z')label+=L" （默认）";
+                AppendMenuW(keys,MF_STRING|(cfg_.zoomKey==k?MF_CHECKED:0),BIND_ZOOM+k,label.c_str());
+            };
+            option('Z');
+            for(int k='A';k<'Z';++k)option(k);
+            for(int k='6';k<='9';++k)option(k);
+            for(int k=VK_F1;k<=VK_F12;++k)option(k);
+            auto label=L"100% / 适应窗口快捷键    "+Config::KeyLabel(cfg_.zoomKey);
+            AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),label.c_str());
+        }
+        add(SHOW_AF,L"显示对焦点",cfg_.showFocus);
+        add(FOLLOW_AF,L"放大后翻图跟随对焦点（100%）",cfg_.followFocus);
+        line();
         add(INFO,L"本机硬件与当前设置…");
         add(AUTO_HW,L"应用本机推荐性能设置",cfg_.autoHardware);
         add(PREFETCH,L"预取相邻照片",cfg_.prefetch);
@@ -885,7 +907,14 @@ void App::ShowMenu(int group){
 }
 
 void App::Execute(int cmd){
-    if(cmd>=BIND_KEEP && Config::ValidKeepKey(cmd-BIND_KEEP)){
+    if(cmd>=BIND_ZOOM){
+        int k=cmd-BIND_ZOOM;
+        if((k=='Z'||Config::ValidKeepKey(k)) && k!=cfg_.keepKey){
+            cfg_.zoomKey=k;SaveConfig();Toast(L"缩放切换键已设为 "+Config::KeyLabel(k));
+        }
+        return;
+    }
+    if(cmd>=BIND_KEEP && cmd-BIND_KEEP!=cfg_.zoomKey && Config::ValidKeepKey(cmd-BIND_KEEP)){
         cfg_.keepKey=cmd-BIND_KEEP;
         SaveConfig();
         Toast(L"保留照片快捷键已设为 "+Config::KeyLabel(cfg_.keepKey));
@@ -893,6 +922,12 @@ void App::Execute(int cmd){
     }
     if(cmd>=QUALITY && cmd<=QUALITY+13){SetQuality(cmd-QUALITY);return;}
     switch(cmd){
+    case SHOW_AF:
+        cfg_.showFocus=!cfg_.showFocus;SaveConfig();
+        if(cfg_.showFocus && image_ && image_->exif.focus.empty())Toast(L"未记录可用的对焦位置");
+        InvalidateRect(hwnd_,nullptr,FALSE);return;
+    case FOLLOW_AF:
+        cfg_.followFocus=!cfg_.followFocus;SaveConfig();return;
     case EXIT_APP: PostMessageW(hwnd_,WM_CLOSE,0,0);return;
     case KEEP_PHOTO: DoKeep();return;
     case CYCLE_QUALITY: CycleQuality();return;
@@ -925,7 +960,7 @@ void App::Execute(int cmd){
     if (wp >= '0' && wp <= '5') { SetRating((int)(wp - '0')); return; }
     if (wp == 'F') { FitView(); InvalidateRect(hwnd_, nullptr, FALSE); return; }
     if (wp == 'Z') {
-        ActualSize();
+        if(!fit_) FitView(); else ActualSize();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
@@ -1095,6 +1130,22 @@ void App::PaintImage() {
     }
     ren_.PushClip(layout_.viewport);
     ren_.DrawBitmap(bmp, dst, src, 1.0f, mode);
+    if(cfg_.showFocus && imagePath_==CurrentPath()){
+        ren_.PushClip(dst);
+        for(auto &f:image_->exif.focus){
+            float x=dst.left+dw*f.x,y=dst.top+dh*f.y;
+            float u=std::max(6.f,f.w*dw*.5f),v=std::max(6.f,f.h*dh*.5f);
+            auto rect=D2D1::RectF(x-u,y-v,x+u,y+v);
+            ren_.StrokeRound(rect,3,D2D1::ColorF(0x000000,.58f),3);
+            auto color=D2D1::ColorF(f.confirmed?0x45ef94:0xffc34b);
+            ren_.StrokeRound(rect,3,color,1.5f);
+            if(&f==&image_->exif.focus.front() && (u>90 || v>90)){
+                ren_.Circle(x,y,6.f,D2D1::ColorF(0x000000,.58f),false,3.f);
+                ren_.Circle(x,y,6.f,color,false,1.5f);
+            }
+        }
+        ren_.PopClip();
+    }
 
     ren_.PopClip();
 }
@@ -1264,6 +1315,7 @@ void App::PaintPanel(int unkept) {
     std::wstring fmt = ex.format.empty() ? L"RAW" : ex.format + L" RAW";
     pill(fmt, theme.accentSoft, theme.accent);
     if (ex.compressed) pill(L"压缩 RAW", Alpha(theme.amber, 0.14f), theme.amber);
+    if(image_ && image_->exif.embeddedPreview)pill(L"机内预览",theme.accentSoft,theme.accent);
     if (image_ && image_->cfa) pill(L"CFA 视图", Alpha(theme.green, 0.13f), theme.green);
     if (image_ && (image_->cuda||image_->directCompute)) pill(L"GPU", Alpha(theme.green, 0.13f), theme.green);
     if (ex.bits > 0) pill(std::to_wstring(ex.bits) + L"-bit", theme.card2, theme.dim);
@@ -1557,6 +1609,11 @@ std::vector<std::pair<std::wstring, std::wstring>> App::BuildBasicRows() const {
     }
     if (image_ && !CurrentPath().empty() &&
         _wcsicmp(imagePath_.c_str(), CurrentPath().c_str()) == 0) {
+        auto &af=image_->exif.focus;
+        if(cfg_.showFocus)out.emplace_back(L"对焦记录",af.empty()?L"无可用位置":(af.front().confirmed?L"合焦区域 × ":L"参考位置 × ")+std::to_wstring(af.size()));
+        if(image_->exif.embeddedPreview){
+            out.emplace_back(L"解码引擎",L"机内 JPEG 预览 · RAW 压缩暂不支持");
+        }else{
         int usedQ = image_->quality >= 0 ? image_->quality : cfg_.demosaicQuality;
         std::wstring qn = usedQ==90 ? L"X-Trans" : usedQ==91?L"边缘导向":QualityName(usedQ);
         if (cfg_.demosaicQuality == 13 && usedQ == 12) qn += L"（RCD 需 CUDA）";
@@ -1576,6 +1633,7 @@ std::vector<std::pair<std::wstring, std::wstring>> App::BuildBasicRows() const {
             out.emplace_back(L"AgX 增益",gain);
         }
     }
+        }
     static const wchar_t *order[] = {
         L"相机", L"镜头", L"拍摄时间", L"输出尺寸", L"传感器尺寸", L"位深",
         L"压缩", L"色彩空间", L"曝光模式", L"测光模式", L"大小", L"格式",
@@ -1844,7 +1902,7 @@ void App::SelectFile(int index, bool force) {
     if (oldIndex >= 0 && index != oldIndex)
         navDir_ = index > oldIndex ? 1 : -1;
     loadError_.clear();
-    fit_ = true;
+    if(!cfg_.followFocus)fit_=true;
     std::wstring path = files_[index].path;
     DecodeOptions opts = Options();
     std::wstring key = CacheKeyFor(path, opts);
@@ -1969,7 +2027,9 @@ void App::SetImage(const std::shared_ptr<ImageData> &img, const std::wstring &pa
     loading_ = false;
     loadError_.clear();
     ReleaseHistPaths();
-    if (!keepView) {
+    if(!keepView && !fit_ && cfg_.followFocus){
+        ActualSize();
+    }else if (!keepView) {
         fit_ = true;
         FitView();
     } else {
@@ -2128,6 +2188,9 @@ void App::FitView() {
 
 void App::ActualSize() {
     if (!image_) return;
+    auto &af=image_->exif.focus;
+    cx_=image_->w*(af.empty()?.5f:af.front().x);
+    cy_=image_->h*(af.empty()?.5f:af.front().y);
     zoom_ = 96.0f / (float)std::max<UINT>(96, ren_.Dpi());
     fit_ = false;
     ClampView();

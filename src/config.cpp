@@ -71,6 +71,10 @@ void Config::Load(const std::wstring &p) {
     if (tone < 0 || tone > 1) tone = 1;
     cuda = ReadInt(L"decode", L"cuda", cuda ? 1 : 0, p) != 0;
     autoHardware = ReadInt(L"decode", L"autoHardware", cuda ? 1 : 0, p) != 0;
+    showFocus=ReadInt(L"ui",L"showFocus",0,p)!=0;
+    followFocus=ReadInt(L"ui",L"followFocus",0,p)!=0;
+    zoomKey=ReadInt(L"shortcuts",L"focusZoom",'Z',p);
+    if(!ValidKeepKey(zoomKey)||zoomKey==keepKey)zoomKey='Z';
     icc = ReadInt(L"ui", L"icc", 1, p) != 0;
     dcp = ReadInt(L"decode", L"dcp", 0, p) != 0;
     crx = ReadInt(L"decode", L"crx", 0, p) != 0;
@@ -124,6 +128,9 @@ void Config::Save(const std::wstring &p) const {
     WriteInt(L"decode", L"tone", tone, p);
     WriteInt(L"decode", L"cuda", cuda ? 1 : 0, p);
     WriteInt(L"decode", L"autoHardware", autoHardware, p);
+    WriteInt(L"ui",L"showFocus",showFocus,p);
+    WriteInt(L"ui",L"followFocus",followFocus,p);
+    WriteInt(L"shortcuts",L"focusZoom",zoomKey,p);
     WriteInt(L"ui", L"icc", icc, p);
     WriteInt(L"decode", L"dcp", dcp, p);
     WriteInt(L"decode", L"crx", crx, p);

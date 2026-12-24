@@ -28,7 +28,10 @@ struct DecodeOptions {
     std::wstring KeySuffix() const;
 };
 
+struct FocusBox {float x,y,w,h; bool confirmed;};
 struct ExifInfo {
+    std::vector<FocusBox> focus;
+    bool embeddedPreview=false;
     std::wstring camera;
     std::wstring lens;
     std::wstring date;
