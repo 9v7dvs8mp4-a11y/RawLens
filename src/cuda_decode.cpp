@@ -75,6 +75,7 @@ struct DriverApi {
     PFN_cuCtxDestroy cuCtxDestroy = nullptr;
     PFN_cuCtxSetCurrent cuCtxSetCurrent = nullptr;
     PFN_cuCtxSynchronize cuCtxSynchronize = nullptr;
+    CUresult (WINAPI *waitStream)(CUstream)=nullptr;
     PFN_cuModuleLoadData cuModuleLoadData = nullptr;
     PFN_cuModuleGetFunction cuModuleGetFunction = nullptr;
     PFN_cuMemAlloc cuMemAlloc = nullptr;
@@ -119,7 +120,7 @@ DriverApi g_api;
 std::mutex g_decMu;
 // 正在等待/执行 CUDA 的主图任务数。预取任务看到它非零就让路，保证主图
 // 不会被一串预取内核挡在后面。
-std::atomic<int> g_mainWait{0};
+
 bool g_engTried = false;
 std::atomic<bool> g_engReady{false};
 CUcontext g_ctx = nullptr;
@@ -175,30 +176,37 @@ struct UploadSlot {
 };
 UploadSlot upload;
 
-// Serve ready prefetch jobs in submission order. A slow unpack cannot block
-// the queue, and a cancelled owner gives up its ticket on every return path.
-struct UploadQueue {
+// Upload and compute are independently admitted. Only ready jobs queue;
+// no worker can reserve the compute arena while it unpacks or uploads.
+// Foreground wins at the next frame boundary. Keep g_decMu for pool cleanup.
+struct JobQueue {
     std::mutex mutex;
     std::condition_variable cv;
-    std::multiset<int> ready;
+    std::multiset<std::pair<bool,int>> ready;
     bool busy=false;
-} uploads;
-struct UploadLease {
+} uploads, computes;
+struct JobLease {
+    JobQueue& queue;
+    explicit JobLease(JobQueue& q):queue(q){}
+    JobLease(const JobLease&)=delete;
     bool held=false;
-    void enter(int id){
-        std::unique_lock<std::mutex> lk(uploads.mutex);
-        auto it=uploads.ready.insert(id);
-        uploads.cv.wait(lk,[&]{return !uploads.busy && it==uploads.ready.begin();});
-        uploads.ready.erase(it);
-        uploads.busy=held=true;
+    bool enter(bool background,int id,const std::atomic<int>* generation){
+        std::unique_lock<std::mutex> lk(queue.mutex);
+        auto it=queue.ready.emplace(background,id);
+        auto stale=[&]{return generation && generation->load()!=id;};
+        queue.cv.wait(lk,[&]{return stale() || (!queue.busy && it==queue.ready.begin());});
+        queue.ready.erase(it);
+        if(stale()){queue.cv.notify_all();return false;}
+        queue.busy=held=true;
+        return true;
     }
     void release(){
         if(!held)return;
-        std::lock_guard<std::mutex> lk(uploads.mutex);
-        uploads.busy=held=false;
-        uploads.cv.notify_all();
+        std::lock_guard<std::mutex> lk(queue.mutex);
+        queue.busy=held=false;
+        queue.cv.notify_all();
     }
-    ~UploadLease(){release();}
+    ~JobLease(){release();}
 };
 
 struct Kernels {
@@ -543,6 +551,7 @@ const CudaInfo &GetCudaInfo() {
         LoadFn(a.dll, "cuCtxDestroy", a.cuCtxDestroy);
     ok &= LoadFn(a.dll, "cuCtxSetCurrent", a.cuCtxSetCurrent);
     ok &= LoadFn(a.dll, "cuCtxSynchronize", a.cuCtxSynchronize);
+    LoadFn(a.dll, "cuStreamSynchronize", a.waitStream);
     ok &= LoadFn(a.dll, "cuModuleLoadData", a.cuModuleLoadData);
     ok &= LoadFn(a.dll, "cuModuleGetFunction", a.cuModuleGetFunction);
     ok &= LoadFn(a.dll, "cuMemAlloc_v2", a.cuMemAlloc) ||
@@ -690,34 +699,21 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             }
         }
     }
-    // 预取任务给主图让路：主图一旦进入 CUDA 阶段，预取最多等它这一轮
-    // 结束，而不是继续抢占 g_decMu。等待有上限，避免异常状态下卡死。
-    if (lowPriority) {
-        for (int spin = 0; spin < 3000 && g_mainWait.load() > 0; ++spin) Sleep(1);
-    }
-    struct MainWaitGuard {
-        bool active;
-        explicit MainWaitGuard(bool a) : active(a) {
-            if (active) g_mainWait.fetch_add(1);
-        }
-        ~MainWaitGuard() {
-            if (active) g_mainWait.fetch_sub(1);
-        }
-    } waitGuard(!lowPriority);
     const size_t span=size_t(H-1)*S.raw_pitch + size_t(W)*2;
     std::unique_lock<std::mutex> stageLock(upload.mutex,std::defer_lock);
-    UploadLease lease;
+    JobLease lease(uploads), compute(computes);
     bool staged=false;
     if(lowPriority && g_engReady && g_info.vramMB>=4096 && opt.interop &&
        !CrxSensor() && !(S.raw_pitch & 1) && pitch2>=size_t(left)+W &&
        span<=(96u<<20) && span>=(8u<<20) && !getenv("RAWLENS_NO_STAGE")){
-        lease.enter(myGen);
+        if(!lease.enter(true,myGen,cancelGen)){err=L"cancelled";return false;}
         stageLock.lock();
         if(cancelGen && cancelGen->load()!=myGen){err=L"cancelled";return false;}
         const auto *first=raw.imgdata.rawdata.raw_image+size_t(top)*pitch2+left;
         staged=upload.transfer(first,span);
-        if(!staged)stageLock.unlock();
+        if(!staged){stageLock.unlock();lease.release();}
     }
+    if(!compute.enter(lowPriority,myGen,cancelGen)){err=L"cancelled";return false;}
     std::lock_guard<std::mutex> decLock(g_decMu);
     if(cancelGen && cancelGen->load()!=myGen){err=L"cancelled";return false;}
     if (!g_engReady) {
@@ -1486,7 +1482,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         rc=launch2d(g_k.dcp,args,W,H);
         if(rc)return failLaunch("DCP correction",rc);
     }
-    rc = a.cuCtxSynchronize();
+    // Do not wait for the next photo on the independent nonblocking stream.
+    rc = a.waitStream ? a.waitStream(nullptr) : a.cuCtxSynchronize();
     if (rc != kCudaSuccess) return failLaunch("等待 CUDA 解码完成失败", rc);
     processMs = NowMs() - tStart;
     if (cancelled()) {

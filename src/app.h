@@ -6,6 +6,7 @@
 #include "render.h"
 #include "workers.h"
 #include <deque>
+#include "prefetch_policy.h"
 
 class App {
 public:
@@ -217,6 +218,7 @@ private:
     ULONGLONG decodeDebounceUntil_ = 0;
     bool decodeDebounce_ = false;
     int navDir_ = 1;
+    PrefetchPolicy feedback_;
     int streak_ = 0;
     ULONGLONG lastStep_ = 0;
     std::vector<std::wstring> slotKey_;

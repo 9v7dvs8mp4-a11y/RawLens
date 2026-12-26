@@ -3,6 +3,7 @@
 #include "cuda_decode.h"
 #include "dx_decode.h"
 #include <windowsx.h>
+#include <dxgi1_4.h>
 #include <shlobj.h>
 #include <cwctype>
 #include <cstdarg>
@@ -1933,6 +1934,7 @@ void App::SelectFile(int index, bool force) {
             ? std::min(6,streak_+1) : 0;
         navDir_ = dir;
     }
+    const auto elapsed = nowStep-lastStep_;
     lastStep_ = nowStep;
     loadError_.clear();
     if(!cfg_.followFocus)fit_=true;
@@ -1941,7 +1943,9 @@ void App::SelectFile(int index, bool force) {
     TrimPrefetch(opts);
     std::wstring key = CacheKeyFor(path, opts);
     cache_.Pin(key);
-    if (auto img = cache_.Get(key)) {
+    auto ready = cache_.Get(key);
+    if(cfg_.autoHardware)feedback_.step(elapsed,streak_>0,bool(ready));
+    if (auto img = ready) {
         ++decodeGen_;
         decodeWorker_.Cancel();
         decodeDebounce_ = false;
@@ -2051,6 +2055,8 @@ void App::ReloadCurrent() {
 void App::SetImage(const std::shared_ptr<ImageData> &img, const std::wstring &path,
                    const std::wstring &key) {
     if (!img) return;
+    if(cfg_.autoHardware && (img->cuda||img->directCompute))
+        feedback_.decoded(img->unpackMs,img->processMs+img->convertMs);
     int oldW = image_ ? image_->w : 0;
     int oldH = image_ ? image_->h : 0;
     bool keepView = preserveView_ && oldW == img->w && oldH == img->h;
@@ -2077,6 +2083,7 @@ void App::SetImage(const std::shared_ptr<ImageData> &img, const std::wstring &pa
 }
 
 void App::ResetPrefetch() {
+    feedback_={};
     if (!prefetchPending_.empty()) PfLog(L"reset pending=%d", (int)prefetchPending_.size());
     for(auto &worker:prefetchWorkers_)worker.Cancel();
     ++prefetchEpoch_;
@@ -2161,6 +2168,29 @@ void App::SchedulePrefetch() {
             bool canon=LowerExt(CurrentPath())==L".cr3" && !opts.crxGpu;
             int desired=canon?std::min(8,maxSlots):std::min(5,maxSlots);
             ahead=std::max(ahead,std::min(desired,capacity));
+        }
+        if(cfg_.autoHardware && frame){
+            auto now=GetTickCount64();
+            if(now>=feedback_.nextProbe){
+                feedback_.nextProbe=now+1000;
+                MEMORYSTATUSEX mem{}; mem.dwLength=sizeof mem;
+                GlobalMemoryStatusEx(&mem);
+                DXGI_QUERY_VIDEO_MEMORY_INFO v{};
+                IDXGIDevice *dx=nullptr;
+                IDXGIAdapter *adapter=nullptr;
+                IDXGIAdapter3 *a3=nullptr;
+                if(SUCCEEDED(opts.interop->QueryInterface(IID_PPV_ARGS(&dx))) &&
+                   SUCCEEDED(dx->GetAdapter(&adapter)) &&
+                   SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&a3))))
+                    a3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&v);
+                SafeRelease(a3); SafeRelease(adapter); SafeRelease(dx);
+                feedback_.memory(mem.ullAvailPhys,v.Budget,v.CurrentUsage,frame);
+            }
+            if(feedback_.pressure)behind=0;
+            int capacity=std::max(1,int(budget/frame)-behind-2);
+            ahead=feedback_.depth(std::min(ahead,capacity));
+            PfLog(L"policy ahead=%d unpack=%.1f gpu=%.1f step=%.1f hit=%.2f pressure=%d",
+                  ahead,feedback_.unpack,feedback_.gpu,feedback_.interval,feedback_.hits,int(feedback_.pressure));
         }
         if(frame && cache_.Bytes()+2*frame>budget){
             std::vector<std::wstring> keep;

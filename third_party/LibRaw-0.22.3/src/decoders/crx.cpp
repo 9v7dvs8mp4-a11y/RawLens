@@ -19,6 +19,10 @@ it under the terms of the one of two licenses as you choose:
 
 #include "../../internal/rawlens_job.h"
 #include <mutex>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#define RL_X64_CRX
+#endif
 #include "../../internal/libraw_cxx_defs.h"
 
 #ifdef _abs
@@ -899,7 +903,7 @@ int crxDecodeTopLineNoRefPrevLine(CrxBandParam *param)
   return 0;
 }
 
-int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
+int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf, int32_t **decoded)
 {
   if (!param || !bandBuf)
     return -1;
@@ -921,7 +925,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
         int32_t *lineBuf = param->lineBuf1 + 1;
         if (crxDecodeTopLine(param))
           return -1;
-        memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+        *decoded = lineBuf;
         ++param->curLine;
       }
       else
@@ -937,7 +941,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
         int32_t *lineBuf = param->lineBuf1 + 1;
         if (crxDecodeTopLineRounded(param))
           return -1;
-        memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+        *decoded = lineBuf;
         ++param->curLine;
       }
     }
@@ -949,7 +953,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
       int32_t *lineBuf = param->lineBuf1 + 1;
       if (crxDecodeTopLineNoRefPrevLine(param))
         return -1;
-      memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+      *decoded = lineBuf;
       ++param->curLine;
     }
   }
@@ -970,7 +974,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
     int32_t *lineBuf = param->lineBuf1 + 1;
     if (crxDecodeLineNoRefPrevLine(param))
       return -1;
-    memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+    *decoded = lineBuf;
     ++param->curLine;
   }
   else if (param->roundedBitsMask <= 0)
@@ -989,7 +993,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
     int32_t *lineBuf = param->lineBuf1 + 1;
     if (crxDecodeLine(param))
       return -1;
-    memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+    *decoded = lineBuf;
     ++param->curLine;
   }
   else
@@ -1008,7 +1012,7 @@ int crxDecodeLine(CrxBandParam *param, uint8_t *bandBuf)
     int32_t *lineBuf = param->lineBuf1 + 1;
     if (crxDecodeLineRounded(param))
       return -1;
-    memcpy(bandBuf, lineBuf, param->subbandWidth * sizeof(int32_t));
+    *decoded = lineBuf;
     ++param->curLine;
   }
   return 0;
@@ -1036,6 +1040,32 @@ libraw_inline int getSubbandRow(CrxSubband *band, int row)
              : (row < band->height - band->rowEndAddOn ? row - band->rowEndAddOn
                                                        : band->height - band->rowEndAddOn - band->rowStartAddOn - 1);
 }
+#ifdef RL_X64_CRX
+// Read exactly 8, 4 or 2 scale entries. Keep the original unsigned multiply
+// and logical shift, followed by signed clamp. Scalar code handles the tail.
+__attribute__((target("avx2")))
+static int rlQuant8(int32_t *dst, const int32_t *src, const uint32_t *q,
+                    int n, int shift, int base, unsigned mult)
+{
+  int i = 0;
+  for (; i + 8 <= n; i += 8)
+  {
+    const __m128i *p = (const __m128i *)(q + (i >> shift));
+    __m256i v;
+    if (!shift) v = _mm256_loadu_si256((const __m256i *)p);
+    else if (shift == 1) v = _mm256_permutevar8x32_epi32(
+      _mm256_castsi128_si256(_mm_loadu_si128(p)), _mm256_setr_epi32(0,0,1,1,2,2,3,3));
+    else v = _mm256_permutevar8x32_epi32(
+      _mm256_castsi128_si256(_mm_loadl_epi64(p)), _mm256_setr_epi32(0,0,0,0,1,1,1,1));
+    v = _mm256_add_epi32(_mm256_set1_epi32(base),
+        _mm256_srli_epi32(_mm256_mullo_epi32(v, _mm256_set1_epi32(mult)), 3));
+    v = _mm256_min_epi32(_mm256_set1_epi32(0x168000), _mm256_max_epi32(v, _mm256_set1_epi32(1)));
+    _mm256_storeu_si256((__m256i *)(dst+i), _mm256_mullo_epi32(v, _mm256_loadu_si256((const __m256i *)(src+i))));
+  }
+  return i;
+}
+#endif
+
 int crxDecodeLineWithIQuantization(CrxSubband *band, CrxQStep *qStep)
 {
   if (!band->dataSize)
@@ -1046,7 +1076,9 @@ int crxDecodeLineWithIQuantization(CrxSubband *band, CrxQStep *qStep)
 
   if (band->supportsPartial && !qStep && crxUpdateQparam(band))
     return -1;
-  if (crxDecodeLine(band->bandParam, band->bandBuf))
+  // Borrow the predictor row until the next entropy decode. Never modify it.
+  int32_t *src;
+  if (crxDecodeLine(band->bandParam, band->bandBuf, &src))
     return -1;
 
   if (band->width <= 0)
@@ -1062,20 +1094,27 @@ int crxDecodeLineWithIQuantization(CrxSubband *band, CrxQStep *qStep)
     for (int i = 0; i < band->colStartAddOn; ++i)
     {
       int32_t quantVal = band->qStepBase + ((qStepTblPtr[0] * band->qStepMult) >> 3);
-      bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+      bandBuf[i] = src[i] * _constrain(quantVal, 1, 0x168000);
     }
 
-    for (int i = band->colStartAddOn; i < band->width - band->colEndAddOn; ++i)
+    int start = band->colStartAddOn;
+#ifdef RL_X64_CRX
+    if (unsigned(band->levelShift) <= 2 && __builtin_cpu_supports("avx2"))
+      start += rlQuant8(bandBuf+start, src+start, qStepTblPtr,
+                        band->width-band->colEndAddOn-start, band->levelShift,
+                        band->qStepBase, band->qStepMult);
+#endif
+    for (int i = start; i < band->width - band->colEndAddOn; ++i)
     {
       int32_t quantVal =
           band->qStepBase + ((qStepTblPtr[(i - band->colStartAddOn) >> band->levelShift] * band->qStepMult) >> 3);
-      bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+      bandBuf[i] = src[i] * _constrain(quantVal, 1, 0x168000);
     }
     int lastIdx = (band->width - band->colEndAddOn - band->colStartAddOn - 1) >> band->levelShift;
     for (int i = band->width - band->colEndAddOn; i < band->width; ++i)
     {
       int32_t quantVal = band->qStepBase + ((qStepTblPtr[lastIdx] * band->qStepMult) >> 3);
-      bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+      bandBuf[i] = src[i] * _constrain(quantVal, 1, 0x168000);
     }
   }
   else
@@ -1085,9 +1124,8 @@ int crxDecodeLineWithIQuantization(CrxSubband *band, CrxQStep *qStep)
     if (band->qParam / 6 >= 6)
       qScale = q_step_tbl[band->qParam % 6] * (1 << (band->qParam / 6 + 26));
 
-    if (qScale != 1)
-      for (int32_t i = 0; i < band->width; ++i)
-        bandBuf[i] *= qScale;
+    for (int32_t i = 0; i < band->width; ++i)
+      bandBuf[i] = src[i] * qScale;
   }
 
   return 0;
@@ -1220,6 +1258,21 @@ int crxIdwt53FilterDecode(CrxPlaneComp *comp, int32_t level, CrxQStep *qStep)
 
   return 0;
 }
+
+#ifdef RL_X64_CRX
+// Four lifting steps. The previous even sample carries across vector blocks.
+static inline void rlLift4(int32_t *dst, const int32_t *lo, const int32_t *hi)
+{
+  __m128i h = _mm_loadu_si128((const __m128i *)hi);
+  __m128i sum = _mm_add_epi32(h, _mm_loadu_si128((const __m128i *)(hi+1)));
+  __m128i even = _mm_sub_epi32(_mm_loadu_si128((const __m128i *)lo),
+      _mm_srai_epi32(_mm_add_epi32(sum, _mm_set1_epi32(2)), 2));
+  __m128i prev = _mm_or_si128(_mm_slli_si128(even, 4), _mm_cvtsi32_si128(dst[0]));
+  __m128i odd = _mm_add_epi32(h, _mm_srai_epi32(_mm_add_epi32(prev, even), 1));
+  _mm_storeu_si128((__m128i *)(dst+1), _mm_unpacklo_epi32(odd, even));
+  _mm_storeu_si128((__m128i *)(dst+5), _mm_unpackhi_epi32(odd, even));
+}
+#endif
 
 int crxIdwt53FilterTransform(CrxPlaneComp *comp, uint32_t level)
 {
@@ -1371,7 +1424,17 @@ int crxIdwt53FilterTransform(CrxPlaneComp *comp, uint32_t level)
       }
       ++band0Buf;
       ++band2Buf;
-      for (int i = 0; i < wavelet->width - 3; i += 2)
+      int i = 0;
+#ifdef RL_X64_CRX
+      for (; i + 6 < wavelet->width - 3; i += 8)
+      {
+        rlLift4(lineBufL0, band0Buf, band1Buf);
+        rlLift4(lineBufL1, band2Buf, band3Buf);
+        band0Buf += 4; band1Buf += 4; band2Buf += 4; band3Buf += 4;
+        lineBufL0 += 8; lineBufL1 += 8;
+      }
+#endif
+      for (; i < wavelet->width - 3; i += 2)
       {
         int32_t delta = band0Buf[0] - ((band1Buf[0] + band1Buf[1] + 2) >> 2);
         lineBufL0[1] = band1Buf[0] + ((delta + lineBufL0[0]) >> 1);
@@ -1901,9 +1964,10 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
         for (int i = 0; i < tile->height; ++i)
         {
           if ((i & 31) == 0 && img->ticket.stale()) return 0;
-          if (crxDecodeLine(planeComp->subBands->bandParam, planeComp->subBands->bandBuf))
+          int32_t *lineData;
+          if (crxDecodeLine(planeComp->subBands->bandParam, planeComp->subBands->bandBuf, &lineData))
             return -1;
-          int32_t *lineData = (int32_t *)planeComp->subBands->bandBuf;
+
           crxConvertPlaneLine(img, imageRow + i, imageCol, planeNumber, lineData, tile->width);
         }
       }
@@ -2667,8 +2731,9 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       auto &b=tile.comps[p].subBands[0];
       if(!b.dataSize){bad=1;continue;}
       for(int y=0;y<h;y++){
-        if(crxDecodeLine(b.bandParam,b.bandBuf)){bad=1;break;}
-        auto line=(const int32_t*)b.bandBuf;
+        int32_t *line;
+        if(crxDecodeLine(b.bandParam,b.bandBuf, &line)){bad=1;break;}
+
         auto row=sharedData+(p*h+y)*w;
         unsigned overflow=0;
         for(int x=0;x<w;x++){
@@ -2720,15 +2785,16 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       for(int y=0;y<band.height;y++){
         if((y&31)==0 && im.ticket.stale()){failed=1;break;}
         if(!band.dataSize){memset(out+y*w,0,band.width*2);continue;}
+        int32_t *line;
         if((!q&&band.supportsPartial&&crxUpdateQparam(&band))||
-           crxDecodeLine(band.bandParam,band.bandBuf)){failed=1;break;}
+           crxDecodeLine(band.bandParam,band.bandBuf, &line)){failed=1;break;}
         if(!q){
           if(band.qParam<0||band.qParam>191){failed=1;break;}
           int power=band.qParam/6-6;
           uint32_t k=q_step_tbl[band.qParam%6];
           quant[quant[4*(p*10+b)]+y]=power<0?k>>(-power):k<<power;
         }
-        const int32_t* line=(const int32_t*)band.bandBuf;
+
         unsigned overflow=0;
         for(int x=0;x<band.width;x++){
           overflow|=unsigned(line[x])+32768u;

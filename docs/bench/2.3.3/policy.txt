@@ -1,0 +1,3 @@
+prefetch cadence, hit ratio, RAM, VRAM, recovery, reversal OK
+10000 SSE2 inverse lifting blocks OK
+771 AVX2 inverse quantization cases OK

@@ -62,7 +62,19 @@ int wmain(int argc,wchar_t**argv){
         DestroyWindow(h);instance=nullptr;return 0;
     }
     printf("frame,ms,shared\n");
+    const bool paced=getenv("RAWLENS_TEST_PACED")!=nullptr;
     for(int i=1;i<n;i++){
+        if(paced){
+            double until=NowMs()+300;
+            while(NowMs()<until){
+                MSG m;
+                while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){
+                    if(m.message==WM_QUIT)return 8;
+                    DispatchMessageW(&m);
+                }
+                Sleep(2);
+            }
+        }
         double start=NowMs();
         SendMessageW(h,WM_KEYDOWN,VK_RIGHT,0);
         if(!wait(i))return 5;
