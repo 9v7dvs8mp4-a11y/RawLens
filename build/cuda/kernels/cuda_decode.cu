@@ -1562,12 +1562,9 @@ __device__ __forceinline__ void agxMapPixel(float r16,float g16,float b16,
 }
 
 // 与 CPU SharpenBgra 完全相同的 3x3 高通 + 阈值 + 百分比缩放。
-extern "C" __global__ void k_sharpen(unsigned char *bgra, const unsigned char *lum,
-                                     int W, int H, int amt, int th) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x < 1 || x >= W - 1 || y < 1 || y >= H - 1) return;
-    int i = y * W + x;
+__device__ __forceinline__ int detailDelta(const unsigned char *lum, int i,
+                                            int W, int H, int amt, int th) {
+    if (i < W || i >= W*(H-1) || i%W == 0 || i%W == W-1) return 0;
     int hp = 4 * (int)lum[i] - (int)lum[i - W] - (int)lum[i + W] -
              (int)lum[i - 1] - (int)lum[i + 1];
     int edge=abs((int)lum[i-1]-lum[i+1])+abs((int)lum[i-W]-lum[i+W]);
@@ -1577,18 +1574,14 @@ extern "C" __global__ void k_sharpen(unsigned char *bgra, const unsigned char *l
     else if (hp < -th)
         hp += th;
     else
-        return;
-    int d = (hp * amt + (hp > 0 ? 200 : -200)) / 400;
-    if (!d) return;
-    unsigned char *p = bgra + (size_t)i * 4;
-    int b = (int)p[0] + d, g = (int)p[1] + d, r = (int)p[2] + d;
-    p[0] = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b));
-    p[1] = (unsigned char)(g < 0 ? 0 : (g > 255 ? 255 : g));
-    p[2] = (unsigned char)(r < 0 ? 0 : (r > 255 ? 255 : r));
+        return 0;
+    return (hp * amt + (hp > 0 ? 200 : -200)) / 400;
 }
 
-extern "C" __global__ void k_hist(const unsigned char *bgra, int W, int H,
-                                  unsigned int *ghist) {
+// Each thread owns one packed pixel. Neighbours come only from immutable luma.
+extern "C" __global__ void k_hist(unsigned int *pixels, int W, int H,
+                                  unsigned int *ghist, const unsigned char *lum,
+                                  int amt, int th, int rgba) {
     __shared__ unsigned int sh[1024];
     for (int t = threadIdx.x; t < 1024; t += blockDim.x) sh[t] = 0u;
     __syncthreads();
@@ -1596,8 +1589,17 @@ extern "C" __global__ void k_hist(const unsigned char *bgra, int W, int H,
     int stride = gridDim.x * blockDim.x;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += stride) {
-        const unsigned char *p = bgra + (size_t)idx * 4;
-        int rr = p[2], gg = p[1], bb = p[0];
+        unsigned v = pixels[idx];
+        int rr = (v >> 16) & 255, gg = (v >> 8) & 255, bb = v & 255;
+        int d = lum ? detailDelta(lum, idx, W, H, amt, th) : 0;
+        if (d) {
+            rr = min(255, max(0, rr+d));
+            gg = min(255, max(0, gg+d));
+            bb = min(255, max(0, bb+d));
+        }
+        if (rgba || d)
+            pixels[idx] = 0xff000000u | (gg << 8) |
+                          (rgba ? (bb << 16) | rr : (rr << 16) | bb);
         atomicAdd(&sh[rr], 1u);
         atomicAdd(&sh[256 + gg], 1u);
         atomicAdd(&sh[512 + bb], 1u);
@@ -1669,10 +1671,7 @@ extern "C" __global__ void k_display(const float *r,
             bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
         }
         int oi = oy * OW + ox;
-        out[oi * 4 + 0] = (unsigned char)bb;
-        out[oi * 4 + 1] = (unsigned char)gg;
-        out[oi * 4 + 2] = (unsigned char)rr;
-        out[oi * 4 + 3] = 255;
+        reinterpret_cast<unsigned int*>(out)[oi] = 0xff000000u | (rr << 16) | (gg << 8) | bb;
         if(lum)lum[oi]=(unsigned char)((rr*77+gg*150+bb*29)>>8);
     }
 }
@@ -1725,12 +1724,6 @@ extern "C" __global__ void k_xt_rgb(const unsigned short* raw,const unsigned sho
     int B=own==2?raw[i]:clip16(int(G+(wt[2]?diff[2]/wt[2]:0)+.5f));
     blend_rgb(clip,p0,p1,p2,R,G,B);
     rr[i]=a*R+b*G+c*B;gg[i]=d*R+e*G+f*B;bb[i]=g*R+h1*G+j*B;
-}
-extern "C" __global__ void k_rgba(const unsigned int* src,unsigned int* dst,int w,int h){
-    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=w||y>=h)return;
-    int i=y*w+x; unsigned v=src[i];
-    dst[i]=(v&0xff00ff00u)|((v&255u)<<16)|((v>>16)&255u);
 }
 
 __device__ void correctDcp(float &r,float &g,float &b,

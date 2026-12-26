@@ -202,7 +202,7 @@ struct UploadLease {
 };
 
 struct Kernels {
-    CUfunction dcp=nullptr,xtGreen=nullptr, xtRgb=nullptr, rgba=nullptr;
+    CUfunction dcp=nullptr,xtGreen=nullptr, xtRgb=nullptr;
     CUfunction sampleCfa=nullptr;
     CUfunction sub = nullptr;
     CUfunction scale = nullptr;
@@ -234,7 +234,6 @@ struct Kernels {
     CUfunction chromaH = nullptr;
     CUfunction chromaV = nullptr;
     CUfunction chromaUp = nullptr;
-    CUfunction sharpen = nullptr;
     CUfunction hist = nullptr;
     CUfunction sceneHist = nullptr;
 };
@@ -295,7 +294,7 @@ bool EnsureEngine(std::wstring &err) {
         const char *name;
         CUfunction *fn;
     } fns[] = {
-        {"k_dcp",&g_k.dcp},{"k_xt_green",&g_k.xtGreen},{"k_xt_rgb",&g_k.xtRgb},{"k_rgba",&g_k.rgba},
+        {"k_dcp",&g_k.dcp},{"k_xt_green",&g_k.xtGreen},{"k_xt_rgb",&g_k.xtRgb},
         {"k_sample_cfa",&g_k.sampleCfa},
         {"k_sub", &g_k.sub},
         {"k_scale", &g_k.scale},
@@ -327,7 +326,6 @@ bool EnsureEngine(std::wstring &err) {
         {"k_chroma_h", &g_k.chromaH},
         {"k_chroma_v", &g_k.chromaV},
         {"k_chroma_up", &g_k.chromaUp},
-        {"k_sharpen", &g_k.sharpen},
         {"k_hist", &g_k.hist},
         {"k_scene_hist", &g_k.sceneHist},
     };
@@ -441,7 +439,7 @@ void discardFrame(size_t i){
     frames.erase(frames.begin()+i);
 }
 std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
-                                          CUdeviceptr src,CUdeviceptr scratch) {
+                                          CUdeviceptr src) {
     auto &a=g_api;
     const size_t bytes=size_t(w)*h*4;
     const size_t budget=std::min<size_t>(1536ull<<20,(g_info.vramMB<<20)/5);
@@ -491,11 +489,9 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
     if(!map(1,&res,nullptr)){
         CudaMemcpy2D m{};
         m.srcMemoryType=kMemDevice;
-        m.srcDevice=scratch;m.srcPitch=m.WidthInBytes=size_t(w)*4;
+        m.srcDevice=src;m.srcPitch=m.WidthInBytes=size_t(w)*4;
         m.Height=h;m.dstMemoryType=3;
-        void*args[]={&src,&scratch,&w,&h};
         ok=!array(&m.dstArray,res,0,0) &&
-           !a.cuLaunchKernel(g_k.rgba,(w+31)/32,(h+7)/8,1,32,8,1,0,nullptr,args,nullptr) &&
            !a.cuMemcpy2D(&m);
         if(unmap(1,&res,nullptr))ok=false;
     }
@@ -859,7 +855,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     // 邻点被并发改写。只在可能启用滤波的高 ISO 下预留。
     size_t oCfaSrc = cfaCapable ? take(N * 2) : 0;
     size_t oOut = take(outBytes);
-    size_t oShare = opt.interop ? take(outBytes) : 0;
     size_t oLut = take(65536 * 2);
     size_t oAgxY = 0, oAgxO = 0, oSceneHist = 0;
     if (opt.tone == 1) {
@@ -1577,15 +1572,9 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         rc = a.cuLaunchKernel(g_k.display, blocks, 1, 1, threads, 1, 1, 0, nullptr,
                               args, nullptr);
         if (rc != kCudaSuccess) return failLaunch("k_display", rc);
-        if(pLum){
-            int amt=opt.sharpenAmount,th=SharpenThreshold(iso);
-            void *argsS[]={&pOut,&pLum,&ow,&oh,&amt,&th};
-            rc=launch2d(g_k.sharpen,argsS,ow,oh);
-            if(rc!=kCudaSuccess)return failLaunch("k_sharpen",rc);
-            profMark("k_sharpen");
-        }
         {
-            void *argsH[] = {&pOut, &ow, &oh, &pGHist};
+            int amt=opt.sharpenAmount,th=SharpenThreshold(iso),rgba=opt.interop?1:0;
+            void *argsH[] = {&pOut, &ow, &oh, &pGHist, &pLum, &amt, &th, &rgba};
             size_t totalPix = (size_t)ow * oh;
             unsigned hb = (unsigned)std::min<size_t>((totalPix + 255) / 256, 4096);
             if (hb == 0) hb = 1;
@@ -1601,14 +1590,16 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     rc = a.cuMemcpyDtoH(ghist, pGHist, sizeof ghist);
     if (rc != kCudaSuccess) return failLaunch("下载输出直方图失败", rc);
     if (cancelled()){err=L"cancelled";return false;}
-    // Reuse the released working planes via dedicated scratch allocated in
-    // the arena. Never overwrite pOut: a failed registration can still download.
-    if(opt.interop) img->texture=ShareFrame(opt.interop.get(),ow,oh,pOut,base+oShare);
+    // k_hist writes the final texture order in place.
+    if(opt.interop) img->texture=ShareFrame(opt.interop.get(),ow,oh,pOut);
     if(!img->texture){
         try { img->bgra.resize(outBytes); }
         catch (...) {err=L"无法分配全尺寸图像";return false;}
         rc = a.cuMemcpyDtoH(img->bgra.data(), pOut, outBytes);
         if (rc != kCudaSuccess) return failLaunch("下载 BGRA 输出失败", rc);
+        // Registration failed after requesting RGBA. CPU images use BGRA.
+        if(opt.interop) for(size_t i=0;i<outBytes;i+=4)
+            std::swap(img->bgra[i],img->bgra[i+2]);
     }
     std::memcpy(img->histR, ghist, 256 * 4);
     std::memcpy(img->histG, ghist + 256, 256 * 4);

@@ -1,0 +1,4 @@
+[] memory, forced fallback and texture OK
+['NO_SHARP'] memory, forced fallback and texture OK
+['ALT_CURVE'] memory, forced fallback and texture OK
+['NO_SHARP', 'ALT_CURVE'] memory, forced fallback and texture OK
