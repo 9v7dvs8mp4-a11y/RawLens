@@ -256,6 +256,8 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (!loading_ && !scanning_) {
                 KillTimer(hwnd_, 1);
                 animTimer_ = false;
+            } else if(!scanning_) {
+                SetTimer(hwnd_,1,33,nullptr);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -1985,11 +1987,17 @@ void App::SelectFile(int index, bool force) {
             SetTimer(hwnd_,7,12,nullptr);
             PfLog(L"select idx=%d miss %ls", index, path.c_str());
         }
+        // Do not repaint the previous 45 MP image for a brief prefetch miss.
+        // A completed frame invalidates immediately. A single bounded timer
+        // restores the overlay even if navigation continues before it fires.
+        if(image_ && !animTimer_ && streak_>0 && elapsed<160 && prefetchPending_.count(key))
+            animTimer_=SetTimer(hwnd_,1,65,nullptr)!=0;
         StartLoadingAnimation();
     }
     EnsureCurrentThumbVisible();
     RequestVisibleThumbs();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if(!loading_ || !image_ || !animTimer_ || !streak_ || elapsed>=160 || !prefetchPending_.count(key))
+        InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::FireDebouncedDecode() {
@@ -2167,6 +2175,8 @@ void App::SchedulePrefetch() {
             int capacity=int(budget/frame)-behind-2;
             bool canon=LowerExt(CurrentPath())==L".cr3" && !opts.crxGpu;
             int desired=canon?std::min(8,maxSlots):std::min(5,maxSlots);
+            // Limit concurrent starts until the first burst of CR3 frames has drained.
+            if(canon) desired=std::min(desired,ahead+std::max(0,int(streak_)-4));
             ahead=std::max(ahead,std::min(desired,capacity));
         }
         if(cfg_.autoHardware && frame){

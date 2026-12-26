@@ -229,8 +229,7 @@ struct Kernels {
     CUfunction dhtGreens = nullptr;
     CUfunction dhtDiagDirs = nullptr;
     CUfunction dhtRefineIdiag = nullptr;
-    CUfunction dhtRbDiag = nullptr;
-    CUfunction dhtRbHv = nullptr;
+    CUfunction dhtRbTile = nullptr;
     CUfunction dhtFinish = nullptr;
     CUfunction rcdLpf = nullptr;
     CUfunction rcdDir = nullptr;
@@ -319,8 +318,7 @@ bool EnsureEngine(std::wstring &err) {
         {"k_dht_greens", &g_k.dhtGreens},
         {"k_dht_diag_dirs", &g_k.dhtDiagDirs},
         {"k_dht_refine_idiag", &g_k.dhtRefineIdiag},
-        {"k_dht_rbdiag", &g_k.dhtRbDiag},
-        {"k_dht_rbhv", &g_k.dhtRbHv},
+        {"k_dht_rb_tile", &g_k.dhtRbTile},
         {"k_dht_finish", &g_k.dhtFinish},
         {"k_rcd_lpf", &g_k.rcdLpf},
         {"k_rcd_dir", &g_k.rcdDir},
@@ -1339,13 +1337,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             void *args[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
                             (void *)&filters2, &PW, &pNdir,
                             &chmin[0], &chmax[0], &chmin[2], &chmax[2], &floorG};
-            rc = launch2d(g_k.dhtRbDiag, args, (W+1)/2, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_rbdiag", rc);
-            void *argsH[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
-                             (void *)&filters2, &PW, &pNdir,
-                             &chmin[0], &chmax[0], &chmin[2], &chmax[2], &floorG};
-            rc = launch2d(g_k.dhtRbHv, argsH, (W+1)/2, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_rbhv", rc);
+            rc = launch2d(g_k.dhtRbTile, args, (W+1)/2, H);
+            if (rc != kCudaSuccess) return failLaunch("k_dht_rb_tile", rc);
         }
         profMark("rb");
         if (cancelled()) {

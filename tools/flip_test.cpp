@@ -26,6 +26,7 @@ int wmain(int argc,wchar_t**argv){
 
     if(!h||!app.Init(h,argv[1]))return 2;
     instance=&app;
+    double paintMs=0;
     auto wait=[&](int i){
         double start=NowMs();
         do{
@@ -36,7 +37,9 @@ int wmain(int argc,wchar_t**argv){
                 if(MenuTest::index(app)==i && MenuTest::ready(app))break;
             }
             if(MenuTest::index(app)==i && MenuTest::ready(app)){
+                double paintStart=NowMs();
                 SendMessageW(h,WM_PAINT,0,0);
+                paintMs=NowMs()-paintStart;
                 return true;
             }
             MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
@@ -61,7 +64,7 @@ int wmain(int argc,wchar_t**argv){
         }
         DestroyWindow(h);instance=nullptr;return 0;
     }
-    printf("frame,ms,shared\n");
+    printf("frame,ms,shared,paint_ms\n");
     const bool paced=getenv("RAWLENS_TEST_PACED")!=nullptr;
     for(int i=1;i<n;i++){
         if(paced){
@@ -78,7 +81,7 @@ int wmain(int argc,wchar_t**argv){
         double start=NowMs();
         SendMessageW(h,WM_KEYDOWN,VK_RIGHT,0);
         if(!wait(i))return 5;
-        printf("%d,%.3f,%d\n",i,NowMs()-start,int(MenuTest::shared(app)));fflush(stdout);
+        printf("%d,%.3f,%d,%.3f\n",i,NowMs()-start,int(MenuTest::shared(app)),paintMs);fflush(stdout);
     }
     DestroyWindow(h);instance=nullptr;
     return 0;

@@ -1,0 +1,3 @@
+quality 3 {} 6 CUDA matches
+quality 13 {} 6 CUDA matches
+quality 11 {'NO_SHARP': '1', 'ALT_CURVE': '1'} 6 CUDA matches

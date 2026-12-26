@@ -4,7 +4,7 @@
 // scale_colors, pre_interpolate (G2 -> G1), AHD demosaic, blend_highlights,
 // convert_to_rgb, then the viewer's percentile tone curve + dither to BGRA.
 //
-// All pixel kernels are gather-style (no tiles); the numerical formulas match
+// DHT red/blue interpolation uses shared tiles; the numerical formulas match
 // the reference tiles at every output pixel in [5, H-6] x [5, W-6].
 
 __device__ __forceinline__ int fc_of(unsigned int filters, int r, int c) {
@@ -806,25 +806,12 @@ __device__ __forceinline__ float dht_line(float base,const float* P,const float*
     return base+k*(v*(x+y)/(a+b)-base);
 }
 
-extern "C" __global__ void k_dht_rbdiag(float *rr, float *gg, float *bb, int W,
-                                        int H, unsigned int filters, int PW,
-                                        const unsigned char *ndir, float chmin0,
-                                        float chmax0, float chmin2,
-                                        float chmax2,float floorG) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    x=2*x+(fc_of(filters,y,0)&1);
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    int js = fc_of(filters, y, 0) & 1;
-    if ((x & 1) != js) return;
-    int uc = fc_of(filters, y, x);
-    if (uc == 3) uc = 1;
-    if (uc == 1) return;
+__device__ __forceinline__ void tileDiag(float *rr,float *gg,float *bb,int p,int PW,
+        int uc,unsigned dir,float chmin0,float chmax0,float chmin2,float chmax2,float floorG){
     int cl = uc ^ 2;
     float *P = (cl == 0) ? rr : bb;
     int dx, dy, dx2, dy2;
-    if (ndir[p] & 16) {
+    if (dir & 16) {
         dx = -1;
         dx2 = 1;
         dy = -1;
@@ -860,20 +847,10 @@ extern "C" __global__ void k_dht_rbdiag(float *rr, float *gg, float *bb, int W,
     P[p] = eg;
 }
 
-extern "C" __global__ void k_dht_rbhv(float *rr, float *gg, float *bb, int W,
-                                      int H, unsigned int filters, int PW,
-                                      const unsigned char *ndir, float chmin0,
-                                      float chmax0, float chmin2,
-                                      float chmax2,float floorG) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    x=2*x+((fc_of(filters,y,0)&1)^1);
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    int js = fc_of(filters, y, 0) & 1;
-    if ((x & 1) == js) return;
+__device__ __forceinline__ void tileHv(float *rr,float *gg,float *bb,int p,int PW,
+        int x,int y,unsigned filters,unsigned dir,float chmin0,float chmax0,float chmin2,float chmax2,float floorG){
     int dx, dy, dx2, dy2;
-    if (ndir[p] & 4) {
+    if (dir & 4) {
         dx = dx2 = 0;
         dy = -1;
         dy2 = 1;
@@ -920,6 +897,54 @@ extern "C" __global__ void k_dht_rbhv(float *rr, float *gg, float *bb, int W,
         eg_b = chmin2;
     rr[p] = eg_r;
     bb[p] = eg_b;
+}
+
+// One 32x8 block owns a 64x8 rectangle. Diagonal interpolation needs
+// a one-site halo for the following HV pass and one more for its own reads.
+extern "C" __global__ void k_dht_rb_tile(float *r,float *g,float *b,int W,int H,
+        unsigned filters,int PW,const unsigned char *ndir,float loR,float hiR,float loB,float hiB,float floorG){
+    constexpr int stride=68,rows=12;
+    __shared__ float rr[stride*rows],gg[stride*rows],bb[stride*rows];
+    int tx=threadIdx.x, ty=threadIdx.y, tid=ty*32+tx;
+    int X=blockIdx.x*64,Y=blockIdx.y*8;
+    // Never read another block's interpolated values.
+    for(int j=tid;j<stride*rows;j+=256){
+        int x=X+j%stride-2,y=Y+j/stride-2;
+        int i=(y+4)*PW+x+4;
+        float R=.5f,G=.5f,B=.5f;
+        if(unsigned(x)<unsigned(W) && unsigned(y)<unsigned(H)){
+            int ch=fc_of(filters,y,x);
+            G=g[i];
+            if(ch==0)R=r[i];
+            if(ch==2)B=b[i];
+        }
+        rr[j]=R;gg[j]=G;bb[j]=B;
+    }
+    __syncthreads();
+    for(int j=tid;j<330;j+=256){
+        int y=Y+j/33-1;
+        if(unsigned(y)>=unsigned(H))continue;
+        int x=X+2*(j%33)-(fc_of(filters,y,0)&1);
+        // Select the non-green site in each pair starting at X-1.
+        if(unsigned(x)>=unsigned(W))continue;
+        int p=(y-Y+2)*stride+x-X+2;
+        int i=(y+4)*PW+x+4;
+        tileDiag(rr,gg,bb,p,stride,fc_of(filters,y,x),ndir[i],loR,hiR,loB,hiB,floorG);
+    }
+    __syncthreads();
+    int y=Y+ty,x=X+tx*2;
+    if(x>=W||y>=H)return;
+    int js=fc_of(filters,y,0)&1;
+    int p=(ty+2)*stride+tx*2+2,i=(y+4)*PW+x+4;
+    if(x+js<W){
+        if(fc_of(filters,y,x+js)==0)b[i+js]=bb[p+js];
+        else r[i+js]=rr[p+js];
+    }
+    int off=1-js;
+    if(x+off<W){
+        tileHv(rr,gg,bb,p+off,stride,x+off,y,filters,ndir[i+off],loR,hiR,loB,hiB,floorG);
+        r[i+off]=rr[p+off];b[i+off]=bb[p+off];
+    }
 }
 
 // Blend highlights and transform to floating-point working RGB.
