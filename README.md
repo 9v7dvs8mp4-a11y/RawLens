@@ -1,9 +1,15 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.3.3</h1>
+<h1 align="center">RawLens 2.3.4</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
+
+## 2.3.4 佳能全尺寸显影与翻图
+
+在 RTX 5070 Laptop GPU 上，以 45 张约 4500 万像素的 R5 和 R5 Mark II CR3 对照 2.3.3。批量全尺寸显影从 17.19 提升到 20.40 张/秒，包含窗口绘制的连续翻图从 14.87 提升到 18.72 张/秒。批量八轮中四轮低于 20 张/秒。全尺寸输出逐像素一致。
+
+[两种测速口径、浮点校验和实验记录](docs/2.3.4.md)
 
 ## 2.3.3 佳能 CRX 和自适应预取
 

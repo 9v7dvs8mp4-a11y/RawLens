@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <mutex>
 #include <array>
+#include <atomic>
 #include <vector>
 
 using namespace std::chrono;
@@ -521,10 +522,7 @@ void BuildAgxYLut(float sceneGain, std::vector<float> &yLut) {
     // 场景曝光增益与 +0.7EV baseline exposure 一起折进 log2 输入：
     // 增益作用在 AgX 场景线性域，而不是先裁到 0..1 再放大。
     const double exposure = std::exp2(0.7) * (double)sceneGain;
-    // Preserve all arithmetic and per-entry rounding. Only split independent indices.
-    int lanes=std::clamp(std::min(omp_get_max_threads(),omp_get_num_procs()/4),1,4);
-#pragma omp parallel for schedule(static) num_threads(lanes) if(lanes>1)
-    for (int i = 0; i < 69632; ++i) {
+    auto compute = [&](int i) {
         const double v = i<65536 ? double(i)/65535.0 : 1.0+(i-65535)/1024.0;
         // yLut：线性通道 -> log2 -> sigmoid -> 2.4 线性化
         double xn = 0.0;
@@ -544,6 +542,31 @@ void BuildAgxYLut(float sceneGain, std::vector<float> &yLut) {
         if (y < 0.0) y = 0.0;
         if (y > 1.0) y = 1.0;
         yLut[i] = (float)y;
+    };
+    // Keep CRX OpenMP teams intact. The GPU has a short dependency on this
+    // CPU table. Share independent ranges with the Windows pool and let the
+    // caller drain any work that has not started.
+    int lanes=std::clamp(std::min(omp_get_max_threads(),omp_get_num_procs()/4),1,4);
+    if(lanes==4 && omp_get_num_procs()>=24){
+        std::atomic<int> next{0};
+        auto drain = [&]{
+            constexpr int chunk=512;
+            static_assert(69632%chunk==0);
+            for(int i=next.fetch_add(chunk);i<69632;i=next.fetch_add(chunk))
+                for(int j=i;j<i+chunk;++j)compute(j);
+        };
+        auto work=CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE,void *arg,PTP_WORK){
+            (*static_cast<decltype(drain)*>(arg))();
+        },&drain,nullptr);
+        if(work){
+            for(int i=1;i<12;++i)SubmitThreadpoolWork(work);
+            drain();
+            WaitForThreadpoolWorkCallbacks(work,TRUE);
+            CloseThreadpoolWork(work);
+        }else drain();
+    }else{
+#pragma omp parallel for schedule(static) num_threads(lanes) if(lanes>1)
+        for(int i=0;i<69632;++i)compute(i);
     }
     std::lock_guard<std::mutex> guard(mu);
     auto &slot=cache[victim++%cache.size()];

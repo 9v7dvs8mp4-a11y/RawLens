@@ -1,0 +1,8 @@
+workers=1 files=12 gpu=12 shared=12 total=1813 ms unpackAvg=90.9 displayAvg=14.3
+resident=12
+workers=3 files=12 gpu=12 shared=12 total=937 ms unpackAvg=97.4 displayAvg=15.3
+resident=12
+workers=3 files=12 gpu=12 shared=12 total=985 ms unpackAvg=98.8 displayAvg=15.1
+resident=12
+workers=1 files=12 gpu=12 shared=12 total=1796 ms unpackAvg=92.4 displayAvg=10.4
+resident=12

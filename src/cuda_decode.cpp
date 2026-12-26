@@ -223,8 +223,6 @@ struct Kernels {
     CUfunction display = nullptr;
     CUfunction cfaStats = nullptr;
     CUfunction dhtInit = nullptr;
-    CUfunction dhtHots = nullptr;
-    CUfunction dhtHotsApply = nullptr;
     CUfunction dhtHvDirs = nullptr;
     CUfunction dhtRefineHv = nullptr;
     CUfunction dhtRefineIhv = nullptr;
@@ -315,8 +313,6 @@ bool EnsureEngine(std::wstring &err) {
         {"k_display", &g_k.display},
         {"k_cfa_stats", &g_k.cfaStats},
         {"k_dht_init", &g_k.dhtInit},
-        {"k_dht_hots", &g_k.dhtHots},
-        {"k_dht_hots_apply", &g_k.dhtHotsApply},
         {"k_dht_hv_dirs", &g_k.dhtHvDirs},
         {"k_dht_refine_hv", &g_k.dhtRefineHv},
         {"k_dht_refine_ihv", &g_k.dhtRefineIhv},
@@ -870,7 +866,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     size_t oLV0 = 0, oLV1 = 0, oLV2 = 0;
     size_t oCbrt = 0;
     size_t oDR = 0, oDG = 0, oDB = 0;
-    size_t oNdir = 0, oNdir2 = 0, oHot = 0, oStats = 0;
+    size_t oNdir = 0, oNdir2 = 0, oStats = 0;
     size_t oLpf = 0, oDir = 0;
     if(xt){
         oDG=take(N*2);
@@ -883,11 +879,11 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         // Keep both direction maps alive until DHT restores temporary hot sites.
         if(useDht){oNdir=take(NP); oNdir2=take(NP); oStats=take(8*4);}
         size_t reuse=off;
-        if(useDht)oHot=take(N * 4);
-        else {oLpf=take(NP * 4);oDir=take(NP * 4);}
+        if(!useDht) {oLpf=take(NP * 4);oDir=take(NP * 4);}
         size_t scratchEnd=off;
         off=reuse;
-        oLH0=take(N*4);oLH1=take(N*4);oLH2=take(N*4);
+        // DHT borrows the output red plane as a padded CFA until the HV pass.
+        oLH0=take((useDht?NP:N)*4);oLH1=take(N*4);oLH2=take(N*4);
         off=std::max(off,scratchEnd);
     } else {
         oGH = take(N * 2);
@@ -938,7 +934,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     CUdeviceptr pVR = 0, pVG = 0, pVB = 0, pLV0 = 0, pLV1 = 0, pLV2 = 0;
     CUdeviceptr pCbrt = 0, pHomo = 0;
     CUdeviceptr pDR = 0, pDG = 0, pDB = 0, pNdir = 0, pNdir2 = 0;
-    CUdeviceptr pHot=0, pStats=0;
+    CUdeviceptr pStats=0;
     CUdeviceptr pChromaY = 0, pChromaCb = 0, pChromaCr = 0;
     CUdeviceptr pChromaTb = 0, pChromaTr = 0;
     if (doChroma) {
@@ -954,7 +950,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         pDR = base + oDR;
         pDG = base + oDG;
         pDB = base + oDB;
-        if(useDht){pNdir = base + oNdir;pHot=base+oHot;}
+        if(useDht){pNdir = base + oNdir;}
         if (useDht) pNdir2 = base + oNdir2;
         if (useDht) pStats = base + oStats;
         if (useRcd) {
@@ -982,6 +978,8 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         unsigned gy = (unsigned)((h + 7) / 8);
         return a.cuLaunchKernel(fn, gx, gy, 1, 32, 8, 1, 0, nullptr, args, nullptr);
     };
+    // Ten full rows plus ten columns of interior pixels, packed into rows.
+    const int borderRows=10+(10*(H-10)+W-1)/W;
     auto failLaunch = [&](const char *what, CUresult r) {
         err = CuErrorText(a, what, r);
         return false;
@@ -1195,7 +1193,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     } else if (useRcd) {
         {
             void *args[] = {&pBayer, &W, &H, (void *)&filters2, &PW,
-                            &pDR,    &pDG, &pDB};
+                            &pDR,    &pDG, &pDB, &pNdir, &pLH0};
             rc = launch2d(g_k.dhtInit, args, PW, PH);
             if (rc != kCudaSuccess) return failLaunch("k_dht_init(rcd)", rc);
         }
@@ -1244,15 +1242,13 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
                              &p0, &p1, &p2, &clip,
                              &m00, &m01, &m02, &m10, &m11, &m12, &m20, &m21,
                              &m22, &pLH0, &pLH1, &pLH2};
-            rc = launch2d(g_k.border, argsB, W, H);
+            rc = launch2d(g_k.border, argsB, W, borderRows);
             if (rc != kCudaSuccess) return failLaunch("k_border(rcd)", rc);
         }
         profMark("rcd_finish");
     } else if (useDht) {
         {
             size_t np = (size_t)PW * PH;
-            rc = a.cuMemsetD32(pNdir, 0, (np + 3) / 4);
-            if (rc != kCudaSuccess) return failLaunch("清空 DHT 方向图失败", rc);
             rc = a.cuMemsetD32(pNdir2, 0, (np + 3) / 4);
             if (rc != kCudaSuccess) return failLaunch("清空 DHT 方向图2失败", rc);
         }
@@ -1263,7 +1259,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             rc = a.cuMemcpyHtoD(pStats, init, sizeof init);
             if (rc != kCudaSuccess) return failLaunch("初始化 CFA 统计失败", rc);
             void *args[] = {&pBayer, &W, &H, (void *)&filters2, &pStats};
-            rc = launch2d(g_k.cfaStats, args, W, H);
+            rc = launch2d(g_k.cfaStats, args, W, (H+15)/16);
             if (rc != kCudaSuccess) return failLaunch("k_cfa_stats", rc);
         }
         unsigned int stats[8] = {};
@@ -1271,9 +1267,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         if (rc != kCudaSuccess) return failLaunch("读取 CFA 统计失败", rc);
         // LibRaw seeds minima from image[0] before ignoring zero samples.
         // k_cfa_stats only reports positive minima. Preserve a zero seed.
-        uint16_t first = 0;
-        rc = a.cuMemcpyDtoH(&first, pBayer, sizeof first);
-        if (rc != kCudaSuccess) return failLaunch("DHT first pixel", rc);
+        const unsigned first = stats[3];
         profMark("cfa_stats");
         int c00 = FcOf(filters2, 0, 0);
         if (c00 == 3) c00 = 1;
@@ -1288,38 +1282,26 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         // ---- DHT：初始化 padded nraw ----
         {
             void *args[] = {&pBayer, &W, &H, (void *)&filters2, &PW,
-                            &pDR,    &pDG, &pDB};
+                            &pDR,    &pDG, &pDB, &pNdir, &pLH0};
             rc = launch2d(g_k.dhtInit, args, PW, PH);
             if (rc != kCudaSuccess) return failLaunch("k_dht_init", rc);
         }
         profMark("dht_init");
-        // ---- DHT：热点检测 + 应用 ----
-        {
-            void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
-                            &pNdir, &pHot};
-            rc = launch2d(g_k.dhtHots, args, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_hots", rc);
-            void *argsA[] = {&pHot, &pNdir, &W, &H, (void *)&filters2, &PW,
-                             &pDR,  &pDG,   &pDB};
-            rc = launch2d(g_k.dhtHotsApply, argsA, W, H);
-            if (rc != kCudaSuccess) return failLaunch("k_dht_hots_apply", rc);
-        }
-        profMark("dht_hots");
         // ---- DHT：水平/垂直方向图 ----
         {
             void *args[] = {&pDR, &pDG, &pDB, &W, &H, (void *)&filters2, &PW,
-                            &pNdir};
-            rc = launch2d(g_k.dhtHvDirs, args, W, H);
+                            &pNdir, &pLH0};
+            rc = launch2d(g_k.dhtHvDirs, args, PW, PH);
             if (rc != kCudaSuccess) return failLaunch("k_dht_hv_dirs", rc);
         }
         profMark("hv_dirs");
         {
             int pass0 = 0, pass1 = 1;
             void *args0[] = {&pNdir, &W, &H, &PW, &pass0};
-            rc = launch2d(g_k.dhtRefineHv, args0, W, H);
+            rc = launch2d(g_k.dhtRefineHv, args0, (W+1)/2, H);
             if (rc != kCudaSuccess) return failLaunch("k_dht_refine_hv(0)", rc);
             void *args1[] = {&pNdir, &W, &H, &PW, &pass1};
-            rc = launch2d(g_k.dhtRefineHv, args1, W, H);
+            rc = launch2d(g_k.dhtRefineHv, args1, (W+1)/2, H);
             if (rc != kCudaSuccess) return failLaunch("k_dht_refine_hv(1)", rc);
         }
         profMark("refine_hv");
@@ -1336,7 +1318,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         {
             void *args[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
                             (void *)&filters2, &PW, &pNdir, &chmin[1], &chmax[1], &floorG};
-            rc = launch2d(g_k.dhtGreens, args, W, H);
+            rc = launch2d(g_k.dhtGreens, args, (W+1)/2, H);
             if (rc != kCudaSuccess) return failLaunch("k_dht_greens", rc);
         }
         profMark("greens");
@@ -1357,12 +1339,12 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             void *args[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
                             (void *)&filters2, &PW, &pNdir,
                             &chmin[0], &chmax[0], &chmin[2], &chmax[2], &floorG};
-            rc = launch2d(g_k.dhtRbDiag, args, W, H);
+            rc = launch2d(g_k.dhtRbDiag, args, (W+1)/2, H);
             if (rc != kCudaSuccess) return failLaunch("k_dht_rbdiag", rc);
             void *argsH[] = {&pDR,   &pDG,   &pDB,     &W,       &H,
                              (void *)&filters2, &PW, &pNdir,
                              &chmin[0], &chmax[0], &chmin[2], &chmax[2], &floorG};
-            rc = launch2d(g_k.dhtRbHv, argsH, W, H);
+            rc = launch2d(g_k.dhtRbHv, argsH, (W+1)/2, H);
             if (rc != kCudaSuccess) return failLaunch("k_dht_rbhv", rc);
         }
         profMark("rb");
@@ -1384,7 +1366,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
                              &p0, &p1, &p2, &clip,
                              &m00, &m01, &m02, &m10, &m11, &m12, &m20, &m21,
                              &m22, &pLH0, &pLH1, &pLH2};
-            rc = launch2d(g_k.border, argsB, W, H);
+            rc = launch2d(g_k.border, argsB, W, borderRows);
             if (rc != kCudaSuccess) return failLaunch("k_border", rc);
         }
         profMark("finish");
@@ -1446,7 +1428,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
                              &p0, &p1, &p2, &clip,
                              &m00, &m01, &m02, &m10, &m11, &m12, &m20, &m21,
                              &m22, &pLH0, &pLH1, &pLH2};
-            rc = launch2d(g_k.border, argsB, W, H);
+            rc = launch2d(g_k.border, argsB, W, borderRows);
             if (rc != kCudaSuccess) return failLaunch("k_border", rc);
         }
     }

@@ -37,7 +37,7 @@ extern "C" __global__ void k_sub(const unsigned short *raw, int pitch2, int left
                                  int top, int W, int H, unsigned int filters,
                                  int cb0, int cb1, int cb2, int cb3,
                                  unsigned short *bayer, unsigned int *dmax, Mosaic6 pattern) {
-    __shared__ unsigned int shmax[256];
+    __shared__ unsigned int shmax[8];
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     unsigned int m = 0;
@@ -53,17 +53,17 @@ extern "C" __global__ void k_sub(const unsigned short *raw, int pitch2, int left
         }
         bayer[y * W + x] = (unsigned short)v;
     }
-    int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    shmax[tid] = m;
+    // 32x8 block: one partial maximum per row.
+#pragma unroll
+    for(int i=16;i;i>>=1)m=max(m,__shfl_down_sync(0xffffffffu,m,i));
+    if(!threadIdx.x)shmax[threadIdx.y]=m;
     __syncthreads();
-    for (int s = (blockDim.x * blockDim.y) >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-            unsigned int o = shmax[tid + s];
-            if (o > shmax[tid]) shmax[tid] = o;
-        }
-        __syncthreads();
+    if(!threadIdx.y){
+        m=threadIdx.x<8?shmax[threadIdx.x]:0;
+#pragma unroll
+        for(int i=4;i;i>>=1)m=max(m,__shfl_down_sync(0xffffffffu,m,i));
+        if(!threadIdx.x && m)atomicMax(dmax,m);
     }
-    if (tid == 0 && shmax[0]) atomicMax(dmax, shmax[0]);
 }
 
 // ------------------------------------------------------------------- WB scaling
@@ -354,8 +354,17 @@ extern "C" __global__ void k_border(const unsigned short *bayer, int W, int H,
                                     float *orB) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    if (x >= 5 && x < W - 5 && y >= 5 && y < H - 5) return;
+    int index=y*W+x;
+    if(x>=W)return;
+    if(index<10*W){
+        if(y>=5)y+=H-10;
+    }else{
+        index-=10*W;
+        if(index>=10*(H-10))return;
+        y=5+index/10;
+        x=index%10;
+        if(x>=5)x+=W-10;
+    }
     int sum[3];
     int cnt[3];
     sum[0] = sum[1] = sum[2] = 0;
@@ -453,165 +462,76 @@ __device__ __forceinline__ const float *dht_plane(const float *r,
     return c == 0 ? r : (c == 1 ? g : b);
 }
 
-// Initialise padded planes: 0.5 everywhere, CFA value where non-zero.
-extern "C" __global__ void k_dht_init(const unsigned short *bayer, int W,
-                                      int H, unsigned int filters, int PW,
-                                      float *rr, float *gg, float *bb) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    int PH = H + 8;
-    if (px >= PW || py >= PH) return;
-    int p = py * PW + px;
-    rr[p] = 0.5f;
-    gg[p] = 0.5f;
-    bb[p] = 0.5f;
-    int x = px - 4, y = py - 4;
-    if (x < 0 || x >= W || y < 0 || y >= H) return;
-    int c = fc_of(filters, y, x);
-    if (c == 3) c = 1;
-    float v = (float)bayer[y * W + x];
-    if (v == 0.0f) return;
-    if (c == 0)
-        rr[p] = v;
-    else if (c == 1)
-        gg[p] = v;
-    else
-        bb[p] = v;
+// In a supported 2x2 Bayer pattern these offsets always refer to the
+// sampled channel. Zero and padding have the same 0.5 value as padded RGB.
+__device__ __forceinline__ float sampled(const unsigned short *src,int x,int y,int W,int H){
+    if(unsigned(x)>=unsigned(W) || unsigned(y)>=unsigned(H))return .5f;
+    unsigned v=src[y*W+x];
+    return v ? float(v) : .5f;
+}
+__device__ __forceinline__ float correctedSample(const unsigned short* src,int x,int y,
+                                                 int W,int H,float v,unsigned char& flag){
+    float a=sampled(src,x+2,y,W,H), b=sampled(src,x-2,y,W,H);
+    float c=sampled(src,x,y+2,W,H), d=sampled(src,x,y-2,W,H);
+    float e=sampled(src,x+1,y,W,H), f=sampled(src,x-1,y,W,H);
+    float g=sampled(src,x,y+1,W,H), h=sampled(src,x,y-1,W,H);
+    if(!((v>a && v>b && v>c && v>d && v>e && v>f && v>g && v>h) ||
+         (v<a && v<b && v<c && v<d && v<e && v<f && v<g && v<h)))return v;
+    float sum=0;
+#pragma unroll
+    for(int j=-2;j<=2;j+=2)
+#pragma unroll
+        for(int i=-2;i<=2;i+=2)
+            if(i || j)sum+=sampled(src,x+i,y+j,W,H);
+    if(dht_dist(v,sum*.125f)<=64.f)return v;
+    flag=64;
+    return dht_dist(d*h,c*g)>dht_dist(b*f,a*e) ? (a+b)*.5f : (c+d)*.5f;
 }
 
-// Per-channel min/max of the WB-scaled CFA data (max in [0..3], min in [4..7]).
-extern "C" __global__ void k_cfa_stats(const unsigned short *bayer, int W,
-                                       int H, unsigned int filters,
-                                       unsigned int *stats) {
-    __shared__ unsigned int smx[3][256];
-    __shared__ unsigned int smn[3][256];
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    unsigned int mx[3] = {0u, 0u, 0u};
-    unsigned int mn[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-    if (x < W && y < H) {
-        int c = fc_of(filters, y, x);
-        if (c > 2) c = 1; // filters2 已合并 G2，这里仅防御
-        unsigned int v = bayer[y * W + x];
-        if (v) {
-            mx[c] = v;
-            mn[c] = v;
-        }
+// The immutable Bayer input allows detection and application in one pass.
+// A null direction map selects RCD initialization without hot-site handling.
+extern "C" __global__ void k_dht_init(const unsigned short *bayer,int W,int H,
+        unsigned filters,int PW,float *rr,float *gg,float *bb,unsigned char *ndir,float *cfa){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=PW || py>=H+8)return;
+    int x=px-4,y=py-4,p=py*PW+px;
+    float v=.5f;
+    int ch=0;
+    unsigned char flag=0;
+    if(unsigned(x)<unsigned(W) && unsigned(y)<unsigned(H)){
+        ch=fc_of(filters,y,x);
+        v=sampled(bayer,x,y,W,H);
+        if(ndir)v=correctedSample(bayer,x,y,W,H,v,flag);
     }
-    int tid = threadIdx.y * blockDim.x + threadIdx.x;
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        smx[k][tid] = mx[k];
-        smn[k][tid] = mn[k];
-    }
-    __syncthreads();
-    for (int s = (blockDim.x * blockDim.y) >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-#pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                unsigned int a = smx[k][tid + s];
-                if (a > smx[k][tid]) smx[k][tid] = a;
-                unsigned int b = smn[k][tid + s];
-                if (b < smn[k][tid]) smn[k][tid] = b;
-            }
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            if (smx[k][0]) atomicMax(&stats[k], smx[k][0]);
-            if (smn[k][0] != 0xFFFFFFFFu) atomicMin(&stats[4 + k], smn[k][0]);
-        }
-    }
+    if(ndir){ndir[p]=flag;cfa[p]=v;return;}
+    rr[p]=ch==0?v:.5f;
+    gg[p]=ch==1?v:.5f;
+    bb[p]=ch==2?v:.5f;
 }
 
-// Hot-pixel detection (LibRaw hide_hots). Writes HOT flag and replacement
-// into hotVal; the caller applies them in a second kernel, so neighbours
-// are always read from the untouched original data.
-extern "C" __global__ void k_dht_hots(const float *rr, const float *gg,
-                                      const float *bb, int W, int H,
-                                      unsigned int filters, int PW,
-                                      unsigned char *ndir, float *hotVal) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    int i = y * W + x;
-    int c = fc_of(filters, y, x);
-    if (c == 3) c = 1;
-    const float *P = dht_plane(rr, gg, bb, c);
-
-    const float *Q = nullptr;
-    const float *R = nullptr;
-    float gx1, gx2, gy1, gy2;
-    if (c != 1) {
-        Q = gg;
-        R = gg;
-        gx1 = gg[p + 1];
-        gx2 = gg[p - 1];
-        gy1 = gg[p + PW];
-        gy2 = gg[p - PW];
-    } else {
-        int js = fc_of(filters, y, 0) & 1;
-        int kc = fc_of(filters, y, js);
-        if (kc == 3) kc = 1;
-        Q = dht_plane(rr, gg, bb, kc);
-        R = dht_plane(rr, gg, bb, kc ^ 2);
-        gx1 = Q[p + 1];
-        gx2 = Q[p - 1];
-        gy1 = R[p + PW];
-        gy2 = R[p - PW];
+// A warp covers one row parity. Lanes separated by two have the same
+// channel. Reduce over 16 rows of this parity before the two lane leaders
+// update the global extrema. All lanes participate even at image edges.
+extern "C" __global__ void k_cfa_stats(const unsigned short *bayer,int W,int H,
+                                       unsigned filters,unsigned *stats){
+    int x=blockIdx.x*32+threadIdx.x,y=blockIdx.y*128+threadIdx.y;
+    unsigned mx=0,mn=0xffffffffu;
+    for(int j=y;j<min(y+128,H);j+=8){
+        unsigned v=x<W?bayer[j*W+x]:0;
+        mx=max(mx,v);
+        if(v)mn=min(mn,v);
     }
-    float cv = P[p];
-    float vx1 = P[p + 2], vx2 = P[p - 2];
-    float vy1 = P[p + 2 * PW], vy2 = P[p - 2 * PW];
-    bool hi = cv > vx1 && cv > vx2 && cv > vy1 && cv > vy2 && cv > gx1 &&
-              cv > gx2 && cv > gy1 && cv > gy2;
-    bool lo = cv < vx1 && cv < vx2 && cv < vy1 && cv < vy2 && cv < gx1 &&
-              cv < gx2 && cv < gy1 && cv < gy2;
-    if (!hi && !lo) return;
-    float avg = 0;
+    if(!x && !y) stats[3]=bayer[0];
 #pragma unroll
-    for (int dy = -2; dy <= 2; dy += 2)
-#pragma unroll
-        for (int dx = -2; dx <= 2; dx += 2) {
-            if (dx == 0 && dy == 0) continue;
-            avg += P[p + dy * PW + dx];
-        }
-    avg *= 0.125f;
-    if (dht_dist(cv, avg) <= 64.0f) return;
-
-    float dv, dh;
-    if (c != 1) {
-        dv = dht_dist(P[p - 2 * PW] * gg[p - PW], P[p + 2 * PW] * gg[p + PW]);
-        dh = dht_dist(P[p - 2] * gg[p - 1], P[p + 2] * gg[p + 1]);
-    } else {
-        dv = dht_dist(gg[p - 2 * PW] * R[p - PW], gg[p + 2 * PW] * R[p + PW]);
-        dh = dht_dist(gg[p - 2] * Q[p - 1], gg[p + 2] * Q[p + 1]);
+    for(int offset=16;offset>=2;offset>>=1){
+        mx=max(mx,__shfl_down_sync(0xffffffffu,mx,offset));
+        mn=min(mn,__shfl_down_sync(0xffffffffu,mn,offset));
     }
-    ndir[p] |= 64;
-    hotVal[i] = dv > dh ? (vx1 + vx2) * 0.5f : (vy1 + vy2) * 0.5f;
-}
-
-extern "C" __global__ void k_dht_hots_apply(const float *hotVal,
-                                            unsigned char *ndir, int W, int H,
-                                            unsigned int filters, int PW,
-                                            float *rr, float *gg, float *bb) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    if (!(ndir[p] & 64)) return;
-    int c = fc_of(filters, y, x);
-    if (c == 3) c = 1;
-    float v = hotVal[y * W + x];
-    if (c == 0)
-        rr[p] = v;
-    else if (c == 1)
-        gg[p] = v;
-    else
-        bb[p] = v;
+    if(threadIdx.x<2 && mx){
+        int ch=fc_of(filters,y,x);
+        atomicMax(stats+ch,mx);
+        atomicMin(stats+4+ch,mn);
+    }
 }
 
 __device__ __forceinline__ int dht_hv_grb(const float *P, const float *G, int p, int PW) {
@@ -635,52 +555,29 @@ __device__ __forceinline__ int dht_hv_grb(const float *P, const float *G, int p,
     return dh < dv ? (e > 256.0f ? 3 : 2) : (e > 256.0f ? 5 : 4);
 }
 
-__device__ __forceinline__ int dht_hv_rbg(const float *P, const float *Q, const float *G, int p,
-                                          int PW) {
-    float hv1 = 2.0f * Q[p - PW] / (G[p - 2 * PW] + G[p]);
-    float hv2 = 2.0f * Q[p + PW] / (G[p + 2 * PW] + G[p]);
-    float kv = dht_dist(hv1, hv2) *
-               dht_dist(G[p] * G[p], G[p - 2 * PW] * G[p + 2 * PW]);
-    kv *= kv;
-    kv *= kv;
-    kv *= kv;
-    float dv = kv * dht_dist(Q[p - 3 * PW] * Q[p + 3 * PW],
-                             Q[p - PW] * Q[p + PW]);
-    float hh1 = 2.0f * P[p - 1] / (G[p - 2] + G[p]);
-    float hh2 = 2.0f * P[p + 1] / (G[p + 2] + G[p]);
-    float kh = dht_dist(hh1, hh2) * dht_dist(G[p] * G[p], G[p - 2] * G[p + 2]);
-    kh *= kh;
-    kh *= kh;
-    kh *= kh;
-    float dh = kh * dht_dist(P[p - 3] * P[p + 3], P[p - 1] * P[p + 1]);
-    float e = dht_dist(dh, dv);
-    return dh < dv ? (e > 256.0f ? 3 : 2) : (e > 256.0f ? 5 : 4);
-}
-
-extern "C" __global__ void k_dht_hv_dirs(const float *rr, const float *gg,
-                                         const float *bb, int W, int H,
-                                         unsigned int filters, int PW,
-                                         unsigned char *ndir) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int p = (y + 4) * PW + (x + 4);
-    int js = fc_of(filters, y, 0) & 1;
-    int kc = fc_of(filters, y, js);
-    if (kc == 3) kc = 1;
-    int d;
-    if ((x & 1) == js)
-        d = dht_hv_grb(dht_plane(rr, gg, bb, kc), gg, p, PW);
-    else
-        d = dht_hv_rbg(dht_plane(rr, gg, bb, kc),
-                       dht_plane(rr, gg, bb, kc ^ 2), gg, p, PW);
-    ndir[p] |= (unsigned char)d;
+// Along either axis the ratio test uses only measured CFA sites for
+// both red/blue and green centres. Read one plane, then expand to RGB.
+extern "C" __global__ void k_dht_hv_dirs(float *rr,float *gg,float *bb,
+        int W,int H,unsigned filters,int PW,unsigned char *ndir,const float *cfa){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=PW || py>=H+8)return;
+    int p=py*PW+px,x=px-4,y=py-4;
+    int ch=0;
+    if(unsigned(x)<unsigned(W) && unsigned(y)<unsigned(H)){
+        ch=fc_of(filters,y,x);
+        ndir[p]|=(unsigned char)dht_hv_grb(cfa,cfa,p,PW);
+    }
+    float v=cfa[p];
+    rr[p]=ch==0?v:.5f;
+    gg[p]=ch==1?v:.5f;
+    bb[p]=ch==2?v:.5f;
 }
 
 extern "C" __global__ void k_dht_refine_hv(unsigned char *ndir, int W, int H,
                                            int PW, int pass) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
+    x=2*x+((y&1)^pass);
     if (x >= W || y >= H) return;
     if ((x & 1) != ((y & 1) ^ pass)) return;
     int p = (y + 4) * PW + (x + 4);
@@ -738,6 +635,7 @@ extern "C" __global__ void k_dht_greens(float *rr, float *gg, float *bb, int W,
                                         float chmax1,float floorG) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
+    x=2*x+(fc_of(filters,y,0)&1);
     if (x >= W || y >= H) return;
     int p = (y + 4) * PW + (x + 4);
     int c = fc_of(filters, y, x);
@@ -915,6 +813,7 @@ extern "C" __global__ void k_dht_rbdiag(float *rr, float *gg, float *bb, int W,
                                         float chmax2,float floorG) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
+    x=2*x+(fc_of(filters,y,0)&1);
     if (x >= W || y >= H) return;
     int p = (y + 4) * PW + (x + 4);
     int js = fc_of(filters, y, 0) & 1;
@@ -968,6 +867,7 @@ extern "C" __global__ void k_dht_rbhv(float *rr, float *gg, float *bb, int W,
                                       float chmax2,float floorG) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
+    x=2*x+((fc_of(filters,y,0)&1)^1);
     if (x >= W || y >= H) return;
     int p = (y + 4) * PW + (x + 4);
     int js = fc_of(filters, y, 0) & 1;
