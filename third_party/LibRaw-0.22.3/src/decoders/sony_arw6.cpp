@@ -14,8 +14,14 @@
 
  */
 
+#include "../../internal/rawlens_job.h"
 #include "../../internal/dcraw_defs.h"
 
+#include <exception>
+#include <utility>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <algorithm>
 #include <stdint.h>
 #include <string.h>
@@ -617,6 +623,14 @@ public:
       return;
     }
     ptr_ += 8;
+#if defined(__GNUC__) && !LibRawBigEndian
+    if (ptr_ >= 0 && ptr_ + 8 <= size_) {
+      memcpy(&cur_, data_ + ptr_, 8);
+      cur_ = __builtin_bswap64(cur_);
+      bit_ = 64;
+      return;
+    }
+#endif
     uint64_t x = 0;
     for (int i = 0; i < 8; i++)
     {
@@ -633,6 +647,11 @@ public:
   {
     sony_arw6_require(nbits >= 0 && nbits <= 32);
     uint32_t out = 0;
+    if (nbits == 0) return 0;
+    if (nbits <= bit_) {
+      bit_ -= nbits;
+      return uint32_t(cur_ >> bit_) & (UINT32_MAX >> (32 - nbits));
+    }
     int remaining = nbits;
     while (remaining > 0)
     {
@@ -640,11 +659,11 @@ public:
       {
         load_next_word();
         if (status)
-          return out << remaining;
+          return remaining == 32 ? 0 : out << remaining;
       }
       const int take = std::min(remaining, bit_);
       bit_ -= take;
-      out = (out << take) |
+      out = (take == 32 ? 0 : out << take) |
             uint32_t((cur_ >> bit_) & ((uint64_t(1) << take) - 1));
       remaining -= take;
     }
@@ -947,8 +966,9 @@ sony_arw6_decode_packet_arrays(const uchar *stream, uint32_t stream_size,
   for (int c = 0; c < components; c++)
     planes.push_back(SonyArw6Plane(expected_rows, row_width));
 
-  for (int ri = 0; ri < p.block_count; ri++)
-  {
+  // A single-stream file can still be split on independent packet records.
+  // Never create a nested team under the multi-tile path.
+  auto record = [&](int ri) {
     const SonyArw6PacketRecord &rec = p.records[ri];
     SonyArw6NativeBits bits(p.data, p.length, rec.payload_offset,
                             rec.byte_length);
@@ -964,7 +984,26 @@ sony_arw6_decode_packet_arrays(const uchar *stream, uint32_t stream_size,
           sony_arw6_decode_component(bits, groups_per_row, shift, dst, row_width);
       }
     }
-  }
+  };
+#ifdef _OPENMP
+  if (!omp_in_parallel() && p.block_count >= 32 && omp_get_max_threads() > 1) {
+    const int threads = std::min(4, omp_get_max_threads());
+    const auto ticket = rawlens_job::current();
+    std::exception_ptr failure;
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int ri = 0; ri < p.block_count; ++ri) {
+      if (ticket.stale()) continue;
+      try { record(ri); }
+      catch (...) {
+#pragma omp critical(sony_packet_error)
+        { if (!failure) failure = std::current_exception(); }
+      }
+    }
+    if (failure) std::rethrow_exception(failure);
+    if (ticket.stale()) throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+  } else
+#endif
+    for (int ri = 0; ri < p.block_count; ++ri) record(ri);
   return planes;
 }
 
@@ -1411,7 +1450,7 @@ static SonyArw6DecodedTile sony_arw6_decode_stream_tile(const uchar *stream,
     for (int y = 0; y < low_count; y++)
       memcpy(cropped.row(y), green.row(y + low_start),
              sizeof(int32_t) * size_t(green.cols));
-    green = cropped;
+    green = std::move(cropped);
   }
 
   std::vector<SonyArw6Plane> r0 =
@@ -1425,7 +1464,7 @@ static SonyArw6DecodedTile sony_arw6_decode_stream_tile(const uchar *stream,
     for (int y = 0; y < low_count; y++)
       memcpy(cropped.row(y), red_residual.row(y + low_start),
              sizeof(int32_t) * size_t(red_residual.cols));
-    red_residual = cropped;
+    red_residual = std::move(cropped);
   }
 
   std::vector<SonyArw6Plane> b0 =
@@ -1439,7 +1478,7 @@ static SonyArw6DecodedTile sony_arw6_decode_stream_tile(const uchar *stream,
     for (int y = 0; y < low_count; y++)
       memcpy(cropped.row(y), blue_residual.row(y + low_start),
              sizeof(int32_t) * size_t(blue_residual.cols));
-    blue_residual = cropped;
+    blue_residual = std::move(cropped);
   }
 
   for (int group = 1; group <= 3; group++)
@@ -1515,10 +1554,10 @@ static SonyArw6DecodedTile sony_arw6_decode_stream_tile(const uchar *stream,
       sony_arw6_final_green(green, g4[0], guarded_height ? 2 : 4);
 
   SonyArw6DecodedTile out;
-  out.green = green;
-  out.red_residual = red_residual;
-  out.blue_residual = blue_residual;
-  out.full_green = full_green;
+  out.green = std::move(green);
+  out.red_residual = std::move(red_residual);
+  out.blue_residual = std::move(blue_residual);
+  out.full_green = std::move(full_green);
   return out;
 }
 
@@ -1564,8 +1603,28 @@ void LibRaw::sony_arw6_load_raw()
                           imgdata.rawparams.max_raw_memory_mb))
     throw LIBRAW_EXCEPTION_ALLOC;
 
-  for (size_t si = 0; si < streams.size(); si++)
+  // RawLens: each stream reconstructs a rectangle independently. Preserve
+  // serial order for overlapping metadata and respect the decoder memory cap.
+  int lanes = 1;
+#ifdef _OPENMP
+  const INT64 cost = max_tile_pixels * SONY_ARW6_WORKING_BYTES_PER_TILE_PIXEL;
+  const INT64 budget = sony_arw6_memory_limit_bytes(imgdata.rawparams.max_raw_memory_mb)
+                       - raw_bytes - data_size;
+  if (cost > 0)
+    lanes = int(std::min<INT64>(std::min(4, omp_get_max_threads()), budget / cost));
+  lanes = std::min(lanes, int(streams.size()));
+  for (size_t i = 0; i < streams.size(); ++i)
+    for (size_t j = 0; j < i; ++j) {
+      const auto &a = streams[i], &b = streams[j];
+      if (a.tile_x < b.tile_x + b.tile_w && b.tile_x < a.tile_x + a.tile_w &&
+          a.tile_y < b.tile_y + b.tile_h && b.tile_y < a.tile_y + a.tile_h)
+        lanes = 1;
+    }
+#endif
+  const auto ticket = rawlens_job::current();
+  auto decode = [&](size_t si)
   {
+    if(ticket.stale()) throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
     checkCancel();
     const SonyArw6StreamInfo &s = streams[si];
     sony_arw6_require(s.offset <= strip.size() &&
@@ -1592,6 +1651,7 @@ void LibRaw::sony_arw6_load_raw()
 
     for (int y = 0; y < half_h; y++)
     {
+      if(ticket.stale()) throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
       checkCancel();
       ushort *row0 =
           raw_image + size_t(s.tile_y + y * 2) * raw_width + s.tile_x;
@@ -1614,5 +1674,20 @@ void LibRaw::sony_arw6_load_raw()
             gavg + 2 * tile.blue_residual.at(y, x));
       }
     }
+  };
+  if (lanes <= 1) {
+    for (size_t i = 0; i < streams.size(); ++i) decode(i);
+    return;
   }
+  std::vector<std::exception_ptr> errors(streams.size());
+  const int count = int(streams.size());
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(lanes) schedule(dynamic,1)
+#endif
+  for (int i = 0; i < count; ++i) {
+    try { decode(i); }
+    catch (...) { errors[i] = std::current_exception(); }
+  }
+  for (const auto &error : errors)
+    if (error) std::rethrow_exception(error);
 }

@@ -122,8 +122,7 @@ private:
     void SchedulePrefetch();
     void ResetPrefetch();
     // 翻页时使用：不作废在途的预取任务，只让它们的结果继续填缓存。
-    void SoftResetPrefetch();
-    bool PrefetchPendingInWindow();
+    void TrimPrefetch(const DecodeOptions &opts);
     void RequestVisibleThumbs();
     int FindFileIndex(const std::wstring &path) const;
     void FireDebouncedDecode();
@@ -204,20 +203,22 @@ private:
 
     ImageCache cache_;
     DecodeWorker decodeWorker_;
-    DecodeWorker prefetchWorker_;
-    DecodeWorker prefetchWorker2_;
-    DecodeWorker prefetchWorker3_;
+    static constexpr int maxSlots=3;
+    DecodeWorker prefetchWorkers_[maxSlots];
     ThumbWorker thumbWorker_;
     std::atomic<int> decodeGen_{0};
     std::atomic<int> prefetchEpoch_{0};
     std::set<std::wstring> prefetchPending_;
     std::set<std::wstring> prefetchFailed_;
-    bool prefetchBusy_[3] = {false, false, false};
-    int prefetchSlotGen_[3] = {-1, -1, -1};
+    bool prefetchBusy_[maxSlots]{};
+    int prefetchSlotGen_[maxSlots] = {-1,-1,-1};
     ULONGLONG lastNavTick_ = 0;
     ULONGLONG decodeDebounceUntil_ = 0;
     bool decodeDebounce_ = false;
     int navDir_ = 1;
+    int streak_ = 0;
+    ULONGLONG lastStep_ = 0;
+    std::wstring slotKey_[maxSlots];
 
     std::map<std::wstring, std::shared_ptr<ThumbData>> thumbs_;
     std::map<std::wstring, std::wstring> thumbErrors_;

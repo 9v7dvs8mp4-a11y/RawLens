@@ -17,6 +17,8 @@ it under the terms of the one of two licenses as you choose:
 
  */
 
+#include "../../internal/rawlens_job.h"
+#include <mutex>
 #include "../../internal/libraw_cxx_defs.h"
 
 #ifdef _abs
@@ -62,6 +64,7 @@ struct CrxBitstream
   uint64_t bitData;
   int32_t bitsLeft;
   LibRaw_abstract_datastream *input;
+  std::mutex *streamMutex;
 };
 
 struct CrxBandParam
@@ -155,6 +158,7 @@ struct CrxTile
 
 struct CrxImage
 {
+  rawlens_job::Ticket ticket;
   uint8_t nPlanes;
   uint16_t planeWidth;
   uint16_t planeHeight;
@@ -172,6 +176,7 @@ struct CrxImage
   int16_t *outBufs[4]; // one per plane
   int16_t *planeBuf;
   LibRaw_abstract_datastream *input;
+  std::mutex *streamMutex;
 #ifdef LIBRAW_CR3_MEMPOOL
   libraw_memmgr memmgr;
   CrxImage() : memmgr(0) {}
@@ -207,18 +212,11 @@ static inline void crxFillBuffer(CrxBitstream *bitStrm)
   {
     bitStrm->curPos = 0;
     bitStrm->curBufOffset += bitStrm->curBufSize;
-#ifdef LIBRAW_USE_OPENMP
-#pragma omp critical
-#endif
     {
-#ifndef LIBRAW_USE_OPENMP
-      bitStrm->input->lock();
-#endif
+      // Serialize seek/read only within this image, not across prefetch workers.
+      std::lock_guard<std::mutex> guard(*bitStrm->streamMutex);
       bitStrm->input->seek(bitStrm->curBufOffset, SEEK_SET);
       bitStrm->curBufSize = bitStrm->input->read(bitStrm->mdatBuf, 1, _min(bitStrm->mdatSize, CRX_BUF_SIZE));
-#ifndef LIBRAW_USE_OPENMP
-      bitStrm->input->unlock();
-#endif
     }
     if (bitStrm->curBufSize < 1) // nothing read
       throw LIBRAW_EXCEPTION_IO_EOF;
@@ -1722,6 +1720,7 @@ int crxParamInit(CrxImage *img, CrxBandParam **param, uint64_t subbandMdatOffset
   (*param)->bitStream.curPos = 0;
   (*param)->bitStream.curBufSize = 0;
   (*param)->bitStream.curBufOffset = subbandMdatOffset;
+  (*param)->bitStream.streamMutex = img->streamMutex;
   (*param)->bitStream.input = img->input;
 
   crxFillBuffer(&(*param)->bitStream);
@@ -1869,6 +1868,7 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
           return -1;
         for (int i = 0; i < tile->height; ++i)
         {
+          if ((i & 31) == 0 && img->ticket.stale()) return 0;
           if (crxIdwt53FilterDecode(planeComp, img->levels - 1, tile->qStep) ||
               crxIdwt53FilterTransform(planeComp, img->levels - 1))
             return -1;
@@ -1887,6 +1887,7 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
 
         for (int i = 0; i < tile->height; ++i)
         {
+          if ((i & 31) == 0 && img->ticket.stale()) return 0;
           if (crxDecodeLine(planeComp->subBands->bandParam, planeComp->subBands->bandBuf))
             return -1;
           int32_t *lineData = (int32_t *)planeComp->subBands->bandBuf;
@@ -2409,6 +2410,7 @@ int crxReadImageHeaders(crx_data_header_t *hdr, CrxImage *img, uint8_t *mdatPtr,
       bitStrm.curBufSize = 0;
       bitStrm.mdatSize = tile->mdatQPDataSize;
       bitStrm.curBufOffset = img->mdatOffset + tile->dataOffset;
+      bitStrm.streamMutex = img->streamMutex;
       bitStrm.input = img->input;
 
       crxFillBuffer(&bitStrm);
@@ -2703,6 +2705,7 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       auto q=tile.qStep?tile.qStep+(b?((b-1)/3):0):nullptr;
       auto out=sharedData+p*w*h+offsets[p*n+b];
       for(int y=0;y<band.height;y++){
+        if((y&31)==0 && im.ticket.stale()){failed=1;break;}
         if(!band.dataSize){memset(out+y*w,0,band.width*2);continue;}
         if((!q&&band.supportsPartial&&crxUpdateQparam(&band))||
            crxDecodeLine(band.bandParam,band.bandBuf)){failed=1;break;}
@@ -2738,6 +2741,9 @@ void LibRaw::crxLoadRaw()
   if (libraw_internal_data.unpacker_data.data_size < (unsigned)hdr.mdatHdrSize)
     derror();
 
+  std::mutex streamMutex;
+  img.ticket = rawlens_job::current();
+  img.streamMutex = &streamMutex;
   img.input = libraw_internal_data.internal_data.input;
 
   // update sizes for the planes
@@ -2785,6 +2791,7 @@ void LibRaw::crxLoadRaw()
     bool done=false;
     try{done=rlDecodeBands(img,hdr.cfaLayout,imgdata.rawdata.raw_image);}catch(...){}
     crxFreeImageData(&img);
+    if(img.ticket.stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
     if(!done){
       // Fresh state is essential after advancing the independent bit readers.
       rlTransform=nullptr;
@@ -2794,10 +2801,11 @@ void LibRaw::crxLoadRaw()
   }
   crxLoadDecodeLoop(&img, hdr.nPlanes);
 
-  if (img.encType == 3)
+  if (!img.ticket.stale() && img.encType == 3)
     crxLoadFinalizeLoopE3(&img, img.planeHeight);
 
   crxFreeImageData(&img);
+  if(img.ticket.stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
 }
 
 int LibRaw::crxParseImageHeader(uchar *cmp1TagData, int nTrack, INT64 size)

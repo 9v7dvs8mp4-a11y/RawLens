@@ -150,9 +150,7 @@ App::App() {
 App::~App() {
     scanner_.Stop();
     thumbWorker_.Stop();
-    prefetchWorker3_.Stop();
-    prefetchWorker2_.Stop();
-    prefetchWorker_.Stop();
+    for(auto &worker:prefetchWorkers_)worker.Stop();
     decodeWorker_.Stop();
     ReleaseCudaFrames();
     ReleaseHistPaths();
@@ -174,9 +172,8 @@ bool App::Init(HWND hwnd, const std::wstring &initialArg) {
 
     decodeWorker_.Start(hwnd_, WM_APP_DECODE_DONE, false, 0);
     int perJob=ClampI((PhysicalCoreCount()-4)/3,1,4);
-    prefetchWorker_.Start(hwnd_, WM_APP_DECODE_DONE, true, perJob, 0);
-    prefetchWorker2_.Start(hwnd_, WM_APP_DECODE_DONE, true, perJob, 1);
-    prefetchWorker3_.Start(hwnd_, WM_APP_DECODE_DONE, true, perJob, 2);
+    for(int slot=0;slot<maxSlots;slot++)
+        prefetchWorkers_[slot].Start(hwnd_, WM_APP_DECODE_DONE, true, perJob, slot);
     thumbWorker_.Start(hwnd_, cfg_.thumbThreads);
 
     std::wstring start = initialArg;
@@ -492,9 +489,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         ++scanGen_;
         scanner_.Stop();
         thumbWorker_.Stop();
-        prefetchWorker_.Stop();
-        prefetchWorker2_.Stop();
-        prefetchWorker3_.Stop();
+        for(auto &worker:prefetchWorkers_)worker.Stop();
         decodeWorker_.Stop();
         KillTimer(hwnd_, 1);
         KillTimer(hwnd_, 2);
@@ -954,7 +949,15 @@ void App::Execute(int cmd){
     case PREFETCH:
         cfg_.autoHardware=false;
         cfg_.prefetch=!cfg_.prefetch;
-        ResetPrefetch();SchedulePrefetch();SaveConfig();return;
+        if(loading_ && prefetchPending_.count(CacheKeyFor(CurrentPath(),Options()))){
+            // The current image may have been delegated to a prefetch slot.
+            ResetPrefetch();
+            FireDebouncedDecode();
+        }else{
+            ResetPrefetch();
+            SchedulePrefetch();
+        }
+        SaveConfig();return;
     case HIST:
         cfg_.histogram=!cfg_.histogram;
         BuildHistPaths();SaveConfig();InvalidateRect(hwnd_,nullptr,FALSE);return;
@@ -1796,7 +1799,7 @@ void App::OnScanDone(ScanMsg *m) {
 void App::OnDecodeDone(DecodeMsg *m) {
     if (!m) return;
     if (m->prefetch) {
-        if(m->slot<0||m->slot>=3||m->gen!=prefetchSlotGen_[m->slot])return;
+        if(m->slot<0||m->slot>=maxSlots||m->gen!=prefetchSlotGen_[m->slot])return;
         prefetchBusy_[m->slot]=false;
         std::wstring key = CacheKeyFor(m->path, m->opts);
         prefetchPending_.erase(key);
@@ -1914,16 +1917,24 @@ void App::SelectFile(int index, bool force) {
     if (!force && index == current_) return;
     int oldIndex = current_;
     current_ = index;
-    if (oldIndex >= 0 && index != oldIndex)
-        navDir_ = index > oldIndex ? 1 : -1;
+    const auto nowStep = GetTickCount64();
+    const int dir = index > oldIndex ? 1 : -1;
+    if (oldIndex >= 0 && index != oldIndex) {
+        streak_ = std::abs(index-oldIndex)==1 && nowStep-lastStep_<450 && dir==navDir_
+            ? std::min(6,streak_+1) : 0;
+        navDir_ = dir;
+    }
+    lastStep_ = nowStep;
     loadError_.clear();
     if(!cfg_.followFocus)fit_=true;
     std::wstring path = files_[index].path;
     DecodeOptions opts = Options();
+    TrimPrefetch(opts);
     std::wstring key = CacheKeyFor(path, opts);
     cache_.Pin(key);
     if (auto img = cache_.Get(key)) {
-        if (!PrefetchPendingInWindow()) SoftResetPrefetch();
+        ++decodeGen_;
+        decodeWorker_.Cancel();
         decodeDebounce_ = false;
         KillTimer(hwnd_, 4);
         preserveView_ = false;
@@ -1933,9 +1944,6 @@ void App::SelectFile(int index, bool force) {
         PfLog(L"select idx=%d hit %ls", index, path.c_str());
         SchedulePrefetch();
     } else {
-        // 翻页时不再作废在途预取：预取线程继续把附近的图解完填缓存，
-        // GPU 也不会因为每次按键都清空任务而空转。
-        SoftResetPrefetch();
         loading_ = true;
         preserveView_ = false;
         pendingPath_ = path;
@@ -1947,10 +1955,12 @@ void App::SelectFile(int index, bool force) {
             // A worker already owns this exact file and options. Accept its result.
             decodeDebounce_=false; KillTimer(hwnd_,4);
             decodeWorker_.Cancel();
+            SchedulePrefetch();
         } else if (rapid) {
             // 快速连翻：主解码线程可能正卡在一张已经翻过去的图的解包上，
             // 此时立刻发起新解码只会排在它后面。等按键停稳约 18ms 再解码，
             // 让最后一张图的解包尽快开始。
+            decodeWorker_.Cancel();
             decodeDebounce_ = true;
             decodeDebounceUntil_ = now + 18;
             SetTimer(hwnd_, 4, 18, nullptr);
@@ -1990,7 +2000,7 @@ void App::FireDebouncedDecode() {
     }
     pendingPath_ = path;
     if(prefetchPending_.count(key))return;
-    if(!PrefetchPendingInWindow())ResetPrefetch();
+    TrimPrefetch(opts);
     ++decodeGen_;
     decodeWorker_.Request(path, opts, decodeGen_.load(), false);
     SetTimer(hwnd_,7,12,nullptr);
@@ -2059,30 +2069,36 @@ void App::SetImage(const std::shared_ptr<ImageData> &img, const std::wstring &pa
 
 void App::ResetPrefetch() {
     if (!prefetchPending_.empty()) PfLog(L"reset pending=%d", (int)prefetchPending_.size());
-    prefetchWorker_.Cancel();
-    prefetchWorker2_.Cancel();
-    prefetchWorker3_.Cancel();
+    for(auto &worker:prefetchWorkers_)worker.Cancel();
     ++prefetchEpoch_;
     prefetchPending_.clear();
-    prefetchBusy_[0] = prefetchBusy_[1] = prefetchBusy_[2] = false;
-    prefetchSlotGen_[0] = prefetchSlotGen_[1] = prefetchSlotGen_[2] = -1;
-}
-
-void App::SoftResetPrefetch() {
-    // 只推进代号，不取消在途任务：正在解包/解码的图继续跑完，结果仍会
-    // 进入缓存（如果离当前位置不远），但不会影响主图显示。
-    ++prefetchEpoch_;
-}
-
-bool App::PrefetchPendingInWindow() {
-    if (prefetchPending_.empty() || current_ < 0) return false;
-    DecodeOptions opts = Options();
-    int lo = std::max(0, current_ - cfg_.prefetchBehind);
-    int hi = std::min((int)files_.size() - 1, current_ + cfg_.prefetchAhead);
-    for (int i = lo; i <= hi; ++i) {
-        if (prefetchPending_.count(CacheKeyFor(files_[i].path, opts))) return true;
+    for(int slot=0;slot<maxSlots;slot++){
+        prefetchBusy_[slot]=false;
+        prefetchSlotGen_[slot]=-1;
     }
-    return false;
+}
+
+void App::TrimPrefetch(const DecodeOptions &opts) {
+    if (prefetchPending_.empty()) return;
+    // Keep useful work on a reversal, including the frame we just selected.
+    // Compare full keys so folder edits and option changes cannot reuse stale indices.
+    int ahead=cfg_.prefetchAhead+2, behind=std::max(1,cfg_.prefetchBehind);
+    for(int slot=0;slot<maxSlots;slot++) {
+        if(!prefetchBusy_[slot])continue;
+        bool keep=false;
+        for(int d=-behind;d<=ahead;d++){
+            int idx=current_+d*navDir_;
+            if(idx>=0 && idx<int(files_.size()) && CacheKeyFor(files_[idx].path,opts)==slotKey_[slot]){
+                keep=true;
+                break;
+            }
+        }
+        if(keep)continue;
+        prefetchWorkers_[slot].Cancel();
+        prefetchPending_.erase(slotKey_[slot]);
+        prefetchBusy_[slot]=false;
+        prefetchSlotGen_[slot]=-1;
+    }
 }
 
 int App::FindFileIndex(const std::wstring &path) const {
@@ -2092,11 +2108,9 @@ int App::FindFileIndex(const std::wstring &path) const {
 }
 
 void App::SchedulePrefetch() {
-    if (!cfg_.prefetch || current_ < 0 || files_.empty()) return;
+    if (!cfg_.prefetch || current_ < 0 || files_.empty() || decodeDebounce_) return;
     auto freeSlot = [&]() -> int {
-        if (!prefetchBusy_[0]) return 0;
-        if (!prefetchBusy_[1]) return 1;
-        if (!prefetchBusy_[2]) return 2;
+        for(int i=0;i<maxSlots;i++)if(!prefetchBusy_[i])return i;
         return -1;
     };
     DecodeOptions opts = Options();
@@ -2111,12 +2125,10 @@ void App::SchedulePrefetch() {
             return false;
         int gen = ++prefetchEpoch_;
         prefetchPending_.insert(key);
+        slotKey_[slot] = key;
         prefetchBusy_[slot] = true;
         prefetchSlotGen_[slot] = gen;
-        DecodeWorker &w = slot == 0 ? prefetchWorker_
-                          : slot == 1 ? prefetchWorker2_
-                                      : prefetchWorker3_;
-        w.Request(p, opts, gen, true);
+        prefetchWorkers_[slot].Request(p, opts, gen, true);
         PfLog(L"request slot=%d dir=%d idx=%d bytes=%llu/%llu %ls", slot, navDir_, idx,
               (unsigned long long)cache_.Bytes(), (unsigned long long)cache_.Limit(),
               p.c_str());
@@ -2131,6 +2143,10 @@ void App::SchedulePrefetch() {
     if(opts.interop && image_ && (image_->cuda||image_->directCompute)){
         size_t frame=size_t(image_->w)*image_->h*4;
         size_t budget=image_->cuda?std::min<size_t>(1536ull<<20,(GetCudaInfo().vramMB<<20)/5):ComputeShareLimit();
+        // Stretch only when a steady sequence and the shared texture budget allow it.
+        if(frame && !tight && cfg_.autoHardware && streak_>=2 && ahead>=3 &&
+           GetTickCount64()-lastStep_<450 && budget/frame>=8)
+            ahead=std::min(ahead+2,int(budget/frame)-behind-3);
         if(frame && cache_.Bytes()+2*frame>budget){
             std::vector<std::wstring> keep;
             for(int n=-behind;n<=ahead;n++){
@@ -2140,7 +2156,6 @@ void App::SchedulePrefetch() {
             cache_.ReserveShared(budget,frame,keep);
         }
     }
-    // 三条预取线程同时跑：一条 CPU 解包时可让 GPU 处理另一条，减少空转。
     // 优先按当前翻页方向铺开，再补反方向与近邻。
     int dir = navDir_ >= 0 ? 1 : -1;
     for (int d = 1; d <= ahead; ++d) {

@@ -1,0 +1,8 @@
+workers=1 files=5 gpu=5 shared=5 total=1110 ms unpackAvg=160.7 displayAvg=11.7
+resident=0
+workers=3 files=5 gpu=5 shared=5 total=547 ms unpackAvg=191.7 displayAvg=9.0
+resident=0
+workers=3 files=5 gpu=5 shared=5 total=547 ms unpackAvg=192.8 displayAvg=8.8
+resident=0
+workers=1 files=5 gpu=5 shared=5 total=1062 ms unpackAvg=163.4 displayAvg=8.7
+resident=0

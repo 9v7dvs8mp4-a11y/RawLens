@@ -21,6 +21,7 @@ it under the terms of the one of two licenses as you choose:
 //
 // See nikon_he_decode.h for the public API.
 
+#include "../../../internal/rawlens_job.h"
 #include "nikon_he_decode.h"
 #include "nikon_he_predecessor.h"
 #include "nikon_he_precinct_decode.h"
@@ -28,6 +29,8 @@ it under the terms of the one of two licenses as you choose:
 #include "nikon_he_simd.h"
 
 #include <atomic>
+#include <memory>
+#include <algorithm>
 #include <vector>
 
 namespace nikon_he {
@@ -102,12 +105,24 @@ HeDecodeResult decode_nikon_he_image(
     const size_t coeff_count =
         static_cast<size_t>(n_tiles) * kStripesPerTile * stripe_ints;
     std::vector<int32_t> tile_coeff_buf(coeff_count, 0);
-    std::vector<int32_t> step1_scratch(coeff_count, 0);
+    // RawLens: only L and H are live after the first merge. Pack rows
+    // contiguously across tile boundaries (step 2 reads adjacent rows).
+    const int merged_stride = 2 * kband;
+    if (kband < image_width / 2) return result;
+    // Step 1 writes every active element before the implicit OpenMP barrier.
+    std::unique_ptr<int32_t[]> step1_scratch(new int32_t[
+        static_cast<size_t>(n_tiles) * kStripesPerTile * merged_stride]);
+    // A one-row tail has no complete Bayer pair. The previous stripe
+    // still sees a zero neighbour, as in the original padded workspace.
+    if (image_height % 64 == 1)
+        std::fill_n(step1_scratch.get()+size_t(n_tiles-1)*kStripesPerTile*merged_stride,
+                    merged_stride,0);
     std::vector<int32_t> overflow(static_cast<size_t>(2 * stripe_ints), 0);
 
     const int loop_n_tiles = n_tiles;
     std::atomic<int> tiles_decoded{0};
     std::atomic<int> total_precincts{0};
+    const auto ticket = rawlens_job::current();
     std::atomic<bool> ok{true};
 
 #if defined(_OPENMP)
@@ -127,6 +142,7 @@ HeDecodeResult decode_nikon_he_image(
 #pragma omp for ordered schedule(dynamic, 1)
 #endif
         for (int t = 0; t < loop_n_tiles; t++) {
+            if (ticket.stale()) ok.store(false, std::memory_order_relaxed);
             const bool skip_tile = !ok.load(std::memory_order_relaxed);
             bool decoded = false;
             int prec_count = 0;
@@ -173,6 +189,7 @@ HeDecodeResult decode_nikon_he_image(
 #pragma omp for ordered schedule(dynamic, 1)
 #endif
         for (int t = 0; t < loop_n_tiles; t++) {
+            if (ticket.stale()) ok.store(false, std::memory_order_relaxed);
             if (!ok.load(std::memory_order_relaxed)) {
 #if defined(_OPENMP)
 #pragma omp ordered
@@ -240,15 +257,15 @@ HeDecodeResult decode_nikon_he_image(
         const int32_t* p3 = tile_stripes + 3 * kband;
         const int32_t* p4 = tile_stripes + 2 * kband;
 
-        int32_t* step1_L = step1_scratch.data()
-            + static_cast<size_t>(t) * kStripesPerTile * stripe_ints;
+        int32_t* step1_L = step1_scratch.get()
+            + static_cast<size_t>(t) * kStripesPerTile * merged_stride;
         int32_t* step1_H = step1_L + kband;
 
         step1_merge_4_to_2(p1, p2_orig, p3, p4,
                            w_rows, w_cols,
                            stripe_ints, stripe_ints,
                            step1_L, step1_H,
-                           stripe_ints,
+                           merged_stride,
                            is_first, is_last);
     }
 
@@ -265,14 +282,14 @@ HeDecodeResult decode_nikon_he_image(
             + static_cast<size_t>(t) * kStripesPerTile * stripe_ints;
         const int32_t* p1 = tile_stripes + kband;
         const int32_t* p4 = tile_stripes + 2 * kband;
-        int32_t* step1_L = step1_scratch.data()
-            + static_cast<size_t>(t) * kStripesPerTile * stripe_ints;
+        int32_t* step1_L = step1_scratch.get()
+            + static_cast<size_t>(t) * kStripesPerTile * merged_stride;
         int32_t* step1_H = step1_L + kband;
         const int tile_row_start = t * 64;
 
         step2_bayer_rows(p1, step1_L, step1_H, p4,
                          w_rows, w_cols,
-                         stripe_ints, stripe_ints,
+                         stripe_ints, merged_stride,
                          lut, out_bayer,
                          image_width, tile_row_start,
                          is_first, is_last);

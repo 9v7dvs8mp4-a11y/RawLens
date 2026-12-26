@@ -1,11 +1,17 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.2.1</h1>
+<h1 align="center">RawLens 2.3.0</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-**[下载 Windows x64 版](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.2.1/RawLens-2.2.1.exe)** · [发布页与源码包](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/tag/v2.2.1)
+## 2.3.0 解码与翻图
+
+新增尼康 14 位无损 NEF 快速解包、索尼 ARW6 分块并行和 OM 位流快读。优化佳能 CR3 并发读取、尼康 HE 中间缓存、CUDA 同步和快速跳图任务取消。原有快捷键及显影设置延续使用。
+
+[2.3.0 实测与已知限制](docs/2.3.0.md) · [自动化回归测试](tools/regression.py)
+
+**[下载此前已发布的 2.2.1 Windows x64 版](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.2.1/RawLens-2.2.1.exe)** · [2.2.1 发布页与源码包](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/tag/v2.2.1)
 
 ## 从 2.1.4 升级到 2.2.1
 

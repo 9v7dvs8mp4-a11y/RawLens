@@ -17,6 +17,7 @@
 
  */
 
+#include "../../internal/rawlens_job.h"
 #include "../../internal/dcraw_defs.h"
 #include "../../internal/libraw_cameraids.h"
 
@@ -912,6 +913,66 @@ void LibRaw::nikon_load_raw()
   getbits(-1);
   try
   {
+    // RawLens: the 14-bit lossless tree has no split or shifted deltas.
+    // Resolve the common prefix and residual in one lookup. Keep the
+    // generic decoder below for other layouts and byte-stuffed streams.
+    if (tree == 5 && !split && !zero_after_ff && huff[0] <= 13) {
+      struct Entry { short delta; unsigned char consumed; };
+      std::vector<Entry> table(8192);
+      for (unsigned k=0; k<8192; ++k) {
+        unsigned symbol=huff[1+(k>>(13-huff[0]))];
+        unsigned n=symbol&15, used=(symbol>>8)+n;
+        if (used && used<=13) {
+          int value=(k>>(13-used)) & ((1u<<n)-1);
+          if(n && value<(1<<(n-1)))value-= (1<<n)-1;
+          table[k]={short(value),(unsigned char)used};
+        }
+      }
+      std::vector<uchar> input(65536);
+      unsigned pos=0, count=0, valid=0;
+      uint64_t bits=0;
+      const auto ticket=rawlens_job::current();
+      for(row=0;row<height;row++){
+        checkCancel();
+        if(ticket.stale()) throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+        for(col=0;col<raw_width;col++){
+          while(valid<24){
+            if(pos==count){
+              const int got=ifp->read(input.data(),1,input.size());
+              if(got<=0)break;
+              pos=0;count=unsigned(got);
+            }
+            if(count-pos>=4){
+              const uchar *b=input.data()+pos;
+              uint32_t word=(uint32_t(b[0])<<24)|(uint32_t(b[1])<<16)|(b[2]<<8)|b[3];
+              bits|=uint64_t(word)<<(32-valid);
+              valid+=32;pos+=4;
+            }else{
+              bits|=uint64_t(input[pos++])<<(56-valid);
+              valid+=8;
+            }
+          }
+          const Entry e=table[bits>>51];
+          unsigned used=e.consumed;
+          diff=e.delta;
+          if(!used){
+            unsigned symbol=huff[1+(bits>>(64-huff[0]))];
+            len=symbol&15;
+            used=(symbol>>8)+len;
+            if(!used)throw LIBRAW_EXCEPTION_IO_CORRUPT;
+            diff=int(bits>>(64-used)) & ((1<<len)-1);
+            if(len && diff<(1<<(len-1)))diff-=(1<<len)-1;
+          }
+          if(used>valid)throw LIBRAW_EXCEPTION_IO_EOF;
+          bits<<=used;valid-=used;
+          if(col<2) hpred[col]=vpred[row&1][col]+=diff;
+          else hpred[col&1]+=diff;
+          if(hpred[col&1]>=max)derror();
+          RAW(row,col)=curve[LIM((short)hpred[col&1],0,0x3fff)];
+        }
+      }
+    }
+    else
     for (min = row = 0; row < height; row++)
     {
       checkCancel();

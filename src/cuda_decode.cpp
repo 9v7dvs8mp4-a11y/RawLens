@@ -1492,9 +1492,12 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if (rc != kCudaSuccess) return failLaunch("k_hist", rc);
             profMark("k_hist");
         }
-        rc = a.cuCtxSynchronize();
-        if (rc != kCudaSuccess) return failLaunch("k_display 同步", rc);
     }
+    // The required synchronous histogram download already waits for all
+    // preceding kernels in the default stream. Avoid a context-wide barrier.
+    uint32_t ghist[1024] = {};
+    rc = a.cuMemcpyDtoH(ghist, pGHist, sizeof ghist);
+    if (rc != kCudaSuccess) return failLaunch("下载输出直方图失败", rc);
     if (cancelled()){err=L"cancelled";return false;}
     // Reuse the released working planes via dedicated scratch allocated in
     // the arena. Never overwrite pOut: a failed registration can still download.
@@ -1505,9 +1508,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         rc = a.cuMemcpyDtoH(img->bgra.data(), pOut, outBytes);
         if (rc != kCudaSuccess) return failLaunch("下载 BGRA 输出失败", rc);
     }
-    uint32_t ghist[1024] = {};
-    rc = a.cuMemcpyDtoH(ghist, pGHist, sizeof ghist);
-    if (rc != kCudaSuccess) return failLaunch("下载输出直方图失败", rc);
     std::memcpy(img->histR, ghist, 256 * 4);
     std::memcpy(img->histG, ghist + 256, 256 * 4);
     std::memcpy(img->histB, ghist + 512, 256 * 4);

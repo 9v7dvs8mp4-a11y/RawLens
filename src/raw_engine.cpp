@@ -1,3 +1,4 @@
+#include "internal/rawlens_job.h"
 #include "focus.h"
 #include "raw_engine.h"
 #include "dcp.h"
@@ -1661,9 +1662,10 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     if(sz.left_margin+sz.width>sz.raw_width||sz.width==sz.raw_width||
        (sz.raw_pitch&&sz.raw_pitch!=2*sz.raw_width))direct=false;
     EnableCrx(allowResident&&crx,direct?raw.get():nullptr);
-    try {r = raw->unpack();}catch(...){EndCrx();omp_set_num_threads(priorThreads);throw;}
+    try {rawlens_job::Scope scope(cancelGen,myGen);r = raw->unpack();}catch(...){EndCrx();omp_set_num_threads(priorThreads);throw;}
     EndCrx();
     omp_set_num_threads(priorThreads);
+    if (cancelGen && cancelGen->load()!=myGen) {err=L"cancelled";return false;}
     double t2 = NowMs();
     // Unsupported Nikon compression can still contain a full size JPEG.
     // unpack() recycles metadata on failure, so open the container again.

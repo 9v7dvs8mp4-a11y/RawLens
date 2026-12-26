@@ -46,6 +46,21 @@ int wmain(int argc,wchar_t**argv){
     if(!wait(0))return 3;
     int n=MenuTest::count(app);
     if(n<3)return 4;
+    if(getenv("RAWLENS_TEST_SEEK")){
+        // Hammer both directions without waiting for a frame in between.
+        for(int target:{n-1,1,n-2,0,n/2,2,n-1,0}){
+            while(MenuTest::index(app)!=target){
+                int before=MenuTest::index(app);
+                SendMessageW(h,WM_KEYDOWN,before<target?VK_RIGHT:VK_LEFT,0);
+                if(MenuTest::index(app)==before)return 6;
+                Sleep(3);
+            }
+            double start=NowMs();
+            if(!wait(target))return 7;
+            printf("target=%d settled=%.2f ms\n",target,NowMs()-start);
+        }
+        DestroyWindow(h);instance=nullptr;return 0;
+    }
     printf("frame,ms,shared\n");
     for(int i=1;i<n;i++){
         double start=NowMs();

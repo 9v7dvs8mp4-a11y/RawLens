@@ -15,6 +15,7 @@ it under the terms of the one of two licenses as you choose:
 
  */
 
+#include "../../internal/rawlens_job.h"
 #include "../../internal/libraw_cxx_defs.h"
 #include <vector>
 
@@ -67,7 +68,7 @@ void skip_bit(uint32_t &vbits)
   {
     while (bitcount < wbits)
       add_data();
-    uint32_t ret = bitstorage << (32 - (bitcount & 0x1f)) >> (32 - wbits);
+    uint32_t ret = bitstorage << ((32 - bitcount) & 31) >> (32 - wbits);
     bitcount -= wbits;
     return ret;
   }
@@ -150,6 +151,32 @@ int32_t oly_code(buffered_bitpump_t *th, unsigned int wbits, unsigned int tag0x6
                            unsigned int tag0x643, int tag0x652, 
                            int *glc, int *t640bits, int *t643bits)
 {
+  // RawLens: peek the normal Rice code in a single window. Leave the
+  // original pump untouched on escape codes, long prefixes and buffer tails.
+#if defined(__GNUC__) && !LibRawBigEndian
+  const unsigned prefix = 1 + tag0x643 + tag0x640;
+  if (tag0x640 <= 11 && tag0x643 <= 11 && prefix <= 12 && th->pos <= th->datasz - 4 && th->bitcount <= 32) {
+    uint32_t next;
+    memcpy(&next, th->bufp + th->pos, 4);
+    next = __builtin_bswap32(next);
+    const uint64_t bits = (uint64_t(th->bitstorage) << 32) | next;
+    const uint32_t head = uint32_t(bits >> th->bitcount);
+    const unsigned zeros = __builtin_clz((head << prefix) | 1u);
+    const unsigned used = prefix + zeros + 1 + wbits;
+    if (zeros < unsigned(tag0x652) && used <= 32) {
+      *t643bits = (head >> (31-tag0x643)) & ((1u << tag0x643)-1);
+      *t640bits = (head >> (32-prefix)) & ((1u << tag0x640)-1);
+      *glc = (zeros << wbits) | ((head >> (32-used)) & ((1u << wbits)-1));
+      if (used > th->bitcount) {
+        th->bitstorage = next;
+        th->pos += 4;
+        th->bitcount += 32;
+      }
+      th->bitcount -= used;
+      return *glc ^ -int(head >> 31);
+    }
+  }
+#endif
   int highdatabit;
 
   if (!th->bitcount)
@@ -178,7 +205,7 @@ int32_t oly_code(buffered_bitpump_t *th, unsigned int wbits, unsigned int tag0x6
         for (i = 15 - wbits; vbits < i;)
           vbits = th->add_data();
 
-        high = th->bitstorage << (32 - (vbits & 0x1f)) >> (wbits + 17);
+        high = th->bitstorage << ((32 - vbits) & 31) >> (wbits + 17);
         vbits -= i;
         th->bitcount = vbits;
       }
@@ -193,7 +220,7 @@ int32_t oly_code(buffered_bitpump_t *th, unsigned int wbits, unsigned int tag0x6
   {
 	  while (vbits < wbits)
 		  vbits = th->add_data();
-	  low = th->bitstorage << (32 - (vbits & 0x1f)) >> (32 - (wbits & 0x1f));
+	  low = th->bitstorage << ((32 - vbits) & 31) >> (32 - (wbits & 0x1f));
 	  th->bitcount = vbits - wbits;
   }
   *glc = low | (high << wbits);
@@ -238,6 +265,7 @@ void LibRaw::olympus_load_raw()
 
 	for (uint32_t row = 0; row < imgdata.sizes.raw_height; row++)
 	{
+		if (rawlens_job::current().stale()) throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
 		checkCancel();
 		for (uint32_t col = 0; col < raw_width; col++)
 		{
@@ -261,7 +289,7 @@ void LibRaw::olympus_load_raw()
 		  if (wbits > tag0x651) 
             wbits = tag0x651;
 
-          if (wbits >= 16)
+          if (wbits < 0 || wbits >= 16)
             throw LIBRAW_EXCEPTION_IO_CORRUPT;
 
           int32_t gcode = oly_code(&pump, wbits, tag0x640, tag0x643, tag0x652, &glc, &t640bits, &t643bits);

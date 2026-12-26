@@ -63,3 +63,14 @@ foreach ($mode in 'auto','directcompute') {
 g++ -O3 ../../tools/score.cpp -o score.exe
 python ../../tools/sweep.py
 ```
+
+## 2.3.0 跨版本回归
+
+分别在两个版本的目录里完成主构建和 bench.ps1。准备专门的翻图副本目录，至少 3 张 RAW，第一张按文件名排在最前。以下命令在 2.3.0 根目录使用 PowerShell 运行。替换路径为本地副本位置。
+
+```powershell
+$photos = (Get-ChildItem .\samples -File -Filter *.CR3 | Sort-Object Name).FullName
+python tools/regression.py ..\RawLens-2.2.1\build .\build @photos --texture --flip $photos[0]
+```
+
+两个版本均需有 unpack_audit.exe、compare.exe 和 flip_test.exe。脚本在新建的临时目录中运行，生成的参考帧按每批 6 张释放。需预留至少 6 张完整 BGRA 图的临时空间。输入为支持的 Bayer RAW，先核对解包状态、尺寸和传感器校验值，再比较全尺寸像素、增益、后端和直方图。--texture 要求 CUDA 共享纹理。省略该项可测试一般内存输出。--flip 可省略，启用时使用旧新版交替顺序，并对新版测试 8 次快速跳转。测试不会操作原图的保留与评分数据。

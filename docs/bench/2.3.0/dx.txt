@@ -1,0 +1,5 @@
+0 q=91 cuda=0 dx=1 bytes=69850464 OK
+1 q=91 cuda=0 dx=1 bytes=78048256 OK
+2 q=91 cuda=0 dx=1 bytes=182822400 OK
+3 q=91 cuda=0 dx=1 bytes=81682560 OK
+4 q=91 cuda=0 dx=1 bytes=131789056 OK
