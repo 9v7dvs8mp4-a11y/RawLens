@@ -5,6 +5,7 @@
 #include "cache.h"
 #include "render.h"
 #include "workers.h"
+#include <deque>
 
 class App {
 public:
@@ -203,22 +204,22 @@ private:
 
     ImageCache cache_;
     DecodeWorker decodeWorker_;
-    static constexpr int maxSlots=3;
-    DecodeWorker prefetchWorkers_[maxSlots];
+    int maxSlots=0;
+    std::deque<DecodeWorker> prefetchWorkers_;
     ThumbWorker thumbWorker_;
     std::atomic<int> decodeGen_{0};
     std::atomic<int> prefetchEpoch_{0};
     std::set<std::wstring> prefetchPending_;
     std::set<std::wstring> prefetchFailed_;
-    bool prefetchBusy_[maxSlots]{};
-    int prefetchSlotGen_[maxSlots] = {-1,-1,-1};
+    std::vector<unsigned char> prefetchBusy_;
+    std::vector<int> prefetchSlotGen_;
     ULONGLONG lastNavTick_ = 0;
     ULONGLONG decodeDebounceUntil_ = 0;
     bool decodeDebounce_ = false;
     int navDir_ = 1;
     int streak_ = 0;
     ULONGLONG lastStep_ = 0;
-    std::wstring slotKey_[maxSlots];
+    std::vector<std::wstring> slotKey_;
 
     std::map<std::wstring, std::shared_ptr<ThumbData>> thumbs_;
     std::map<std::wstring, std::wstring> thumbErrors_;

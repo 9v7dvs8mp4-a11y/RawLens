@@ -1,9 +1,15 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.3.0</h1>
+<h1 align="center">RawLens 2.3.1</h1>
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
+
+## 2.3.1 佳能 CR3 连续翻图
+
+按物理核心数的一半设置预取线程池，根据显存预算与翻图节奏控制实际任务量。改进 CRX 位流读取，符合条件的 CUDA 后台任务可以在上一张显影时上传下一张 RAW。
+
+[实测结果、限制与复测方法](docs/2.3.1.md)
 
 ## 2.3.0 解码与翻图
 

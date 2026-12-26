@@ -266,7 +266,20 @@ libraw_inline uint32_t rlRice(CrxBandParam* p){
   auto s=&p->bitStream;
   unsigned k=p->kParam;
   if(k>31)throw LIBRAW_EXCEPTION_IO_CORRUPT;
-  if(s->bitsLeft<24 && s->curPos+4<=s->curBufSize)crxRefill(s);
+  // Refresh a full lookahead from the current band, advancing only by the
+  // complete bytes that fit. Tail reads still use the checked scalar pump.
+  if(s->bitsLeft<24 && s->curPos+8<=s->curBufSize){
+    uint64_t word;
+    memcpy(&word,s->mdatBuf+s->curPos,8);
+    unsigned consumed=(64-s->bitsLeft)>>3;
+#if !LibRawBigEndian
+    word=__builtin_bswap64(word);
+#endif
+    s->bitData|=word>>s->bitsLeft;
+    s->bitsLeft+=consumed*8;
+    s->curPos+=consumed;
+    s->bitData&=~uint64_t(0)<<(64-s->bitsLeft);
+  }
   if(s->bitData){
     unsigned z=__builtin_clzll(s->bitData), n=z+1+k;
     if(z<41 && n<=unsigned(s->bitsLeft) && n<64){

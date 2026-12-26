@@ -74,6 +74,7 @@ struct ImageData {
     bool cuda = false;
     bool directCompute=false;
     bool residentBayer=false;
+    bool stagedUpload=false;
     bool crxGpu=false;
     int quality = -1;      // 实际生效的去马赛克算法（RCD 在 CPU 上回退为 AAHD）
     float sceneGain = 1.0f; // AgX 前的场景线性曝光增益

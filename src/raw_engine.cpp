@@ -522,7 +522,7 @@ void BuildAgxYLut(float sceneGain, std::vector<float> &yLut) {
     // 增益作用在 AgX 场景线性域，而不是先裁到 0..1 再放大。
     const double exposure = std::exp2(0.7) * (double)sceneGain;
     // Preserve all arithmetic and per-entry rounding. Only split independent indices.
-    int lanes=std::clamp(omp_get_num_procs()/4,1,8);
+    int lanes=std::clamp(std::min(omp_get_max_threads(),omp_get_num_procs()/4),1,4);
 #pragma omp parallel for schedule(static) num_threads(lanes) if(lanes>1)
     for (int i = 0; i < 69632; ++i) {
         const double v = i<65536 ? double(i)/65535.0 : 1.0+(i-65535)/1024.0;

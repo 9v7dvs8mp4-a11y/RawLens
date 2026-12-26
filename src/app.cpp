@@ -171,7 +171,16 @@ bool App::Init(HWND hwnd, const std::wstring &initialArg) {
     UpdateLayout();
 
     decodeWorker_.Start(hwnd_, WM_APP_DECODE_DONE, false, 0);
-    int perJob=ClampI((PhysicalCoreCount()-4)/3,1,4);
+    // Half the physical cores form the worker pool. Each CRX job already
+    // fans out to four planes. Limit the actual queue separately below.
+    maxSlots=std::max(1,cores_/2);
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int perJob=ClampI(int(si.dwNumberOfProcessors)/std::min(maxSlots,6),1,4);
+    prefetchWorkers_.resize(maxSlots);
+    prefetchSlotGen_.assign(maxSlots,-1);
+    prefetchBusy_.assign(maxSlots,0);
+    slotKey_.resize(maxSlots);
     for(int slot=0;slot<maxSlots;slot++)
         prefetchWorkers_[slot].Start(hwnd_, WM_APP_DECODE_DONE, true, perJob, slot);
     thumbWorker_.Start(hwnd_, cfg_.thumbThreads);
@@ -703,7 +712,7 @@ void App::ShowHardware(){
         L"\n\n首选解码   "+backend+L"    "+(cfg_.autoHardware?L"自动":L"手动")+
         L"\n内存缓存   "+number(int(cache_.Limit()>>20))+L" MB       显示缓存   "+number(cfg_.gpuBitmapCache)+L" 张"+
         L"\n缩略图   "+number(cfg_.thumbThreads)+L" 线程       预取   "+
-        (cfg_.prefetch?L"前 "+number(cfg_.prefetchAhead)+L" / 后 "+number(cfg_.prefetchBehind):L"关闭")+
+        (cfg_.prefetch?number(maxSlots)+L" 线程池 · 基础前 "+number(cfg_.prefetchAhead)+L" / 后 "+number(cfg_.prefetchBehind):L"关闭")+
         L"\n\n实际解码引擎随格式和算法变化，详见照片信息。";
     MessageBoxW(hwnd_,msg.c_str(),L"本机硬件与当前设置",MB_OK);
 }
@@ -2082,7 +2091,7 @@ void App::TrimPrefetch(const DecodeOptions &opts) {
     if (prefetchPending_.empty()) return;
     // Keep useful work on a reversal, including the frame we just selected.
     // Compare full keys so folder edits and option changes cannot reuse stale indices.
-    int ahead=cfg_.prefetchAhead+2, behind=std::max(1,cfg_.prefetchBehind);
+    int ahead=std::max(std::min(maxSlots,8),cfg_.prefetchAhead)+2, behind=std::max(1,cfg_.prefetchBehind);
     for(int slot=0;slot<maxSlots;slot++) {
         if(!prefetchBusy_[slot])continue;
         bool keep=false;
@@ -2135,18 +2144,24 @@ void App::SchedulePrefetch() {
         return true;
     };
     // 只有确实很小的缓存（<2GB）才在接近上限时收窄预取，避免反复淘汰/重解；
-    // 大缓存即使填满也保持三路并行，LRU 淘汰不影响速度。
+    // 留出当前帧和反方向缓存，避免共享纹理不足而退回内存。
     bool tight = cache_.Limit() < (size_t)(2048u << 20) &&
                  cache_.Bytes() + (size_t)(300u << 20) >= cache_.Limit();
     int ahead = tight ? std::min(1, cfg_.prefetchAhead) : cfg_.prefetchAhead;
     int behind = tight ? 0 : cfg_.prefetchBehind;
+
     if(opts.interop && image_ && (image_->cuda||image_->directCompute)){
         size_t frame=size_t(image_->w)*image_->h*4;
         size_t budget=image_->cuda?std::min<size_t>(1536ull<<20,(GetCudaInfo().vramMB<<20)/5):ComputeShareLimit();
-        // Stretch only when a steady sequence and the shared texture budget allow it.
+        // Only expand for steady navigation. Budget two extra frames for
+        // display and replacement, and leave room for the reverse direction.
         if(frame && !tight && cfg_.autoHardware && streak_>=2 && ahead>=3 &&
-           GetTickCount64()-lastStep_<450 && budget/frame>=8)
-            ahead=std::min(ahead+2,int(budget/frame)-behind-3);
+           GetTickCount64()-lastStep_<450 && budget/frame>=8){
+            int capacity=int(budget/frame)-behind-2;
+            bool canon=LowerExt(CurrentPath())==L".cr3" && !opts.crxGpu;
+            int desired=canon?std::min(8,maxSlots):std::min(5,maxSlots);
+            ahead=std::max(ahead,std::min(desired,capacity));
+        }
         if(frame && cache_.Bytes()+2*frame>budget){
             std::vector<std::wstring> keep;
             for(int n=-behind;n<=ahead;n++){

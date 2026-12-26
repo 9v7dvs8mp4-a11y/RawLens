@@ -13,18 +13,21 @@ import tempfile
 
 def run():
     p = argparse.ArgumentParser()
-    p.add_argument("baseline", type=Path, help="2.2.1 build directory")
+    p.add_argument("baseline", type=Path, help="previous build directory")
     p.add_argument("candidate", type=Path, help="new build directory")
     p.add_argument("photos", type=Path, nargs="+")
     p.add_argument("--texture", action="store_true", help="also require CUDA shared texture readback")
+    p.add_argument("--stage", action="store_true", help="require CUDA background upload after a warm-up frame")
     p.add_argument("--flip", type=Path, help="first photo in a separate test folder of copies")
     args = p.parse_args()
     photos = [str(photo.resolve(strict=True)) for photo in args.photos]
     roots = [args.baseline.resolve(), args.candidate.resolve()]
     env = dict(os.environ, RAWLENS_TEST_COPIES="1")
-    for key in ("TEST_CRX","NO_SHARP","ALT_CURVE","RAWLENS_TEST_SEEK","RAWLENS_CHECK_TEXTURE"):
+    for key in ("TEST_CRX","NO_SHARP","ALT_CURVE","RAWLENS_TEST_SEEK","RAWLENS_CHECK_TEXTURE","RAWLENS_CHECK_STAGE","RAWLENS_NO_STAGE"):
         env.pop(key, None)
-    if args.texture:
+    if args.stage:
+        env["RAWLENS_CHECK_STAGE"]="1"
+    if args.texture or args.stage:
         env["RAWLENS_CHECK_TEXTURE"] = "1"
     with tempfile.TemporaryDirectory(prefix="rawlens-") as td:
         tmp = Path(td)
@@ -46,11 +49,12 @@ def run():
         # Batches limit temporary disk space on high-resolution test sets.
         for start in range(0,len(photos),6):
             batch = photos[start:start+6]
+            if args.stage: batch.insert(0,batch[0])
             for v, mode in enumerate(("save","check")):
                 invoke(v,"compare","11",mode,"ref",*batch)
             for i in range(len(batch)):
                 (tmp/f"ref{i}.bin").unlink()
-        result = dict(bayer_matches=len(photos), pixel_matches=len(photos), texture=args.texture)
+        result = dict(bayer_matches=len(photos), pixel_matches=len(photos), texture=args.texture or args.stage, staged=args.stage)
         if args.flip:
             first = str(args.flip.resolve(strict=True))
             rows = [[],[]]

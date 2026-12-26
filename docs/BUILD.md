@@ -74,3 +74,7 @@ python tools/regression.py ..\RawLens-2.2.1\build .\build @photos --texture --fl
 ```
 
 两个版本均需有 unpack_audit.exe、compare.exe 和 flip_test.exe。脚本在新建的临时目录中运行，生成的参考帧按每批 6 张释放。需预留至少 6 张完整 BGRA 图的临时空间。输入为支持的 Bayer RAW，先核对解包状态、尺寸和传感器校验值，再比较全尺寸像素、增益、后端和直方图。--texture 要求 CUDA 共享纹理。省略该项可测试一般内存输出。--flip 可省略，启用时使用旧新版交替顺序，并对新版测试 8 次快速跳转。测试不会操作原图的保留与评分数据。
+
+## 2.3.1 CUDA 预取路径复测
+
+以 2.3.0 为基准，使用 2.3.1 的脚本和 compare.exe，两个版本先分别执行 bench.ps1。准备可以走 CUDA 共享纹理的 Bayer CR3 副本。将上面的 --texture 替换成 --stage。每批额外解码一次首张用于初始化，临时空间按 7 张完整图像准备。候选版在每张照片上检查是否经过异步上传，未经过则退出并返回错误。可单独设置 RAWLENS_NO_STAGE=1 对照正常浏览的同步上传路径，回归脚本会移除该环境变量。

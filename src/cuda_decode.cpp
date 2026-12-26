@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <condition_variable>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -119,10 +121,85 @@ std::mutex g_decMu;
 // 不会被一串预取内核挡在后面。
 std::atomic<int> g_mainWait{0};
 bool g_engTried = false;
-bool g_engReady = false;
+std::atomic<bool> g_engReady{false};
 CUcontext g_ctx = nullptr;
 CUmodule g_mod = nullptr;
 std::wstring g_modKind;
+
+// A single bounded staging slot. The next worker can transfer its Bayer
+// plane while the current frame is still computing. Lock order: upload,
+// then decoder. Foreground requests never have to wait on this slot.
+struct UploadSlot {
+    std::mutex mutex;
+    CUstream stream=nullptr;
+    void *host=nullptr;
+    CUdeviceptr device=0;
+    size_t capacity=0;
+    bool disabled=false;
+    CUresult (WINAPI *create)(CUstream*,unsigned)=nullptr;
+    CUresult (WINAPI *destroy)(CUstream)=nullptr;
+    CUresult (WINAPI *synchronize)(CUstream)=nullptr;
+    CUresult (WINAPI *allocHost)(void**,size_t)=nullptr;
+    CUresult (WINAPI *freeHost)(void*)=nullptr;
+    CUresult (WINAPI *copy)(CUdeviceptr,const void*,size_t,CUstream)=nullptr;
+    void reset(){
+        if(stream)destroy(stream);
+        if(host)freeHost(host);
+        if(device)g_api.cuMemFree(device);
+        stream=nullptr; host=nullptr; device=0; capacity=0;
+    }
+    bool transfer(const void* src,size_t bytes){
+        if(disabled || g_api.cuCtxSetCurrent(g_ctx))return false;
+        if(capacity<bytes){
+            reset();
+            const size_t n=(bytes+(16u<<20)-1)&~size_t((16u<<20)-1);
+            auto dll=g_api.dll;
+            if(!LoadFn(dll,"cuStreamCreate",create) ||
+               !LoadFn(dll,"cuStreamDestroy_v2",destroy) ||
+               !LoadFn(dll,"cuStreamSynchronize",synchronize) ||
+               !LoadFn(dll,"cuMemAllocHost_v2",allocHost) ||
+               !LoadFn(dll,"cuMemFreeHost",freeHost) ||
+               !LoadFn(dll,"cuMemcpyHtoDAsync_v2",copy) ||
+               create(&stream,1) || allocHost(&host,n) || g_api.cuMemAlloc(&device,n)){
+                reset(); disabled=true; return false;
+            }
+            capacity=n;
+        }
+        std::memcpy(host,src,bytes);
+        // Wait on this worker only. No access to the shared compute arena yet.
+        if(copy(device,host,bytes,stream) || synchronize(stream)){
+            disabled=true;return false;
+        }
+        return true;
+    }
+};
+UploadSlot upload;
+
+// Serve ready prefetch jobs in submission order. A slow unpack cannot block
+// the queue, and a cancelled owner gives up its ticket on every return path.
+struct UploadQueue {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::multiset<int> ready;
+    bool busy=false;
+} uploads;
+struct UploadLease {
+    bool held=false;
+    void enter(int id){
+        std::unique_lock<std::mutex> lk(uploads.mutex);
+        auto it=uploads.ready.insert(id);
+        uploads.cv.wait(lk,[&]{return !uploads.busy && it==uploads.ready.begin();});
+        uploads.ready.erase(it);
+        uploads.busy=held=true;
+    }
+    void release(){
+        if(!held)return;
+        std::lock_guard<std::mutex> lk(uploads.mutex);
+        uploads.busy=held=false;
+        uploads.cv.notify_all();
+    }
+    ~UploadLease(){release();}
+};
 
 struct Kernels {
     CUfunction dcp=nullptr,xtGreen=nullptr, xtRgb=nullptr, rgba=nullptr;
@@ -429,6 +506,10 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
 } // namespace
 
 void ReleaseCudaFrames(bool idleOnly){
+    if(!idleOnly){
+        std::lock_guard<std::mutex> guard(upload.mutex);
+        if(g_engReady && !g_api.cuCtxSetCurrent(g_ctx))upload.reset();
+    }
     std::unique_lock<std::mutex> lock(g_decMu,std::defer_lock);
     if(idleOnly){
         if(!lock.try_lock())return;
@@ -627,6 +708,20 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if (active) g_mainWait.fetch_sub(1);
         }
     } waitGuard(!lowPriority);
+    const size_t span=size_t(H-1)*S.raw_pitch + size_t(W)*2;
+    std::unique_lock<std::mutex> stageLock(upload.mutex,std::defer_lock);
+    UploadLease lease;
+    bool staged=false;
+    if(lowPriority && g_engReady && g_info.vramMB>=4096 && opt.interop &&
+       !CrxSensor() && !(S.raw_pitch & 1) && pitch2>=size_t(left)+W &&
+       span<=(96u<<20) && span>=(8u<<20) && !getenv("RAWLENS_NO_STAGE")){
+        lease.enter(myGen);
+        stageLock.lock();
+        if(cancelGen && cancelGen->load()!=myGen){err=L"cancelled";return false;}
+        const auto *first=raw.imgdata.rawdata.raw_image+size_t(top)*pitch2+left;
+        staged=upload.transfer(first,span);
+        if(!staged)stageLock.unlock();
+    }
     std::lock_guard<std::mutex> decLock(g_decMu);
     if(cancelGen && cancelGen->load()!=myGen){err=L"cancelled";return false;}
     if (!g_engReady) {
@@ -929,7 +1024,6 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     int subPitch = W;
     // The final BGRA buffer is idle until display. Use it to upload the
     // full stride in one transfer, then let k_sub write a packed Bayer plane.
-    const size_t span = size_t(H-1)*S.raw_pitch + size_t(W)*2;
     if(CrxSensor()){
         if(!ImportCrx(CrxSensor(),pBayer,left,top,W,H))return false;
         if(cfaCapable){
@@ -938,6 +1032,9 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
             if(launch2d(g_k.sampleCfa,args,(W+7)/8,(H+10)/11)||
                a.cuMemcpyDtoH(sensorHist,pGHist,sizeof sensorHist))return false;
         }
+    }else if(staged){
+        subInput=upload.device;
+        subPitch=int(pitch2);
     }else if (!(S.raw_pitch & 1) && pitch2 >= size_t(left)+W &&
               span <= outBytes && span/2 <= INT_MAX &&
               size_t(top)+H <= S.raw_height) {
@@ -977,7 +1074,12 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         if (rc != kCudaSuccess) return failLaunch("k_sub", rc);
         unsigned dmax = 0;
         rc = a.cuMemcpyDtoH(&dmax, pDmax, 4);
-        if (rc != kCudaSuccess) return failLaunch("读取 data_maximum 失败", rc);
+        if (rc != kCudaSuccess) {
+            if(staged)upload.disabled=true;
+            return failLaunch("读取 data_maximum 失败", rc);
+        }
+        // Synchronous dmax readback ends k_sub's use of the input.
+        if(staged){stageLock.unlock();lease.release();}
         profMark("k_sub+dmax");
         libraw_decoder_info_t decoder{};
         if (raw.get_decoder_info(&decoder) == LIBRAW_SUCCESS &&
@@ -1513,6 +1615,7 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
     std::memcpy(img->histB, ghist + 512, 256 * 4);
     std::memcpy(img->histL, ghist + 768, 256 * 4);
     displayMs = NowMs() - tDisp;
+    img->stagedUpload = staged;
     img->processMs = processMs;
     img->convertMs = displayMs;
     out = std::move(img);

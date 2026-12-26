@@ -1,0 +1,8 @@
+target=59 settled=257.62 ms
+target=1 settled=221.73 ms
+target=58 settled=5.71 ms
+target=0 settled=4.07 ms
+target=30 settled=180.90 ms
+target=2 settled=5.07 ms
+target=59 settled=138.97 ms
+target=0 settled=124.02 ms

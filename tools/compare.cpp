@@ -49,7 +49,9 @@ int wmain(int argc,wchar_t**argv){
  bool save=!wcscmp(argv[2],L"save");
  for(int i=4;i<argc;i++){
   std::shared_ptr<ImageData>a;std::wstring e;
-  if(!DecodeFullRaw(argv[i],o,nullptr,0,a,e)||!a)return 2;
+  const bool prefetch=getenv("RAWLENS_CHECK_STAGE") && !save && i>4;
+  if(!DecodeFullRaw(argv[i],o,nullptr,0,a,e,prefetch)||!a)return 2;
+  if(prefetch && !a->stagedUpload)return 10;
   if(window && !readFrame(*a,o.interop.get()))return 9;
   if(a->bgra.empty())return 2;
   auto path=std::wstring(argv[3])+std::to_wstring(i-4)+L".bin";
