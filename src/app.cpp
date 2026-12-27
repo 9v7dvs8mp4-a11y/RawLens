@@ -1931,6 +1931,7 @@ void App::SelectFile(int index, bool force) {
     current_ = index;
     const auto nowStep = GetTickCount64();
     const int dir = index > oldIndex ? 1 : -1;
+    const bool turn = oldIndex >= 0 && index != oldIndex && dir != navDir_;
     if (oldIndex >= 0 && index != oldIndex) {
         streak_ = std::abs(index-oldIndex)==1 && nowStep-lastStep_<450 && dir==navDir_
             ? std::min(6,streak_+1) : 0;
@@ -1966,19 +1967,23 @@ void App::SelectFile(int index, bool force) {
         ULONGLONG now = GetTickCount64();
         bool rapid = (now - lastNavTick_) < 130;
         lastNavTick_ = now;
+        // Replacing the generation interrupts a running CRX unpack. Skip
+        // the navigation delay at a turn, a direct jump or the end of a run.
+        const bool crx = LowerExt(path)==L".cr3";
+        const bool priority = crx && (turn || std::abs(index-oldIndex)>1 ||
+                                     !index || index+1==int(files_.size()));
         if(prefetchPending_.count(key)){
             // A worker already owns this exact file and options. Accept its result.
             decodeDebounce_=false; KillTimer(hwnd_,4);
             decodeWorker_.Cancel();
             SchedulePrefetch();
-        } else if (rapid) {
-            // 快速连翻：主解码线程可能正卡在一张已经翻过去的图的解包上，
-            // 此时立刻发起新解码只会排在它后面。等按键停稳约 18ms 再解码，
-            // 让最后一张图的解包尽快开始。
+        } else if (rapid && !priority) {
+            // Coalesce repeated steps while the main decoder drops the stale image.
             decodeWorker_.Cancel();
             decodeDebounce_ = true;
-            decodeDebounceUntil_ = now + 18;
-            SetTimer(hwnd_, 4, 18, nullptr);
+            const UINT delay = crx ? 10 : 18;
+            decodeDebounceUntil_ = now + delay;
+            SetTimer(hwnd_, 4, delay, nullptr);
             PfLog(L"select idx=%d miss deferred %ls", index, path.c_str());
         } else {
             decodeDebounce_ = false;
@@ -2133,11 +2138,13 @@ int App::FindFileIndex(const std::wstring &path) const {
 
 void App::SchedulePrefetch() {
     if (!cfg_.prefetch || current_ < 0 || files_.empty() || decodeDebounce_) return;
+    const DecodeOptions opts = Options();
+    const bool foreground = loading_ && image_ && cfg_.autoHardware && !streak_ &&
+        LowerExt(CurrentPath())==L".cr3" && !prefetchPending_.count(CacheKeyFor(CurrentPath(),opts));
     auto freeSlot = [&]() -> int {
         for(int i=0;i<maxSlots;i++)if(!prefetchBusy_[i])return i;
         return -1;
     };
-    DecodeOptions opts = Options();
     auto tryIndex = [&](int idx) -> bool {
         if (idx < 0 || idx >= (int)files_.size()) return false;
         int slot = freeSlot();
@@ -2175,8 +2182,8 @@ void App::SchedulePrefetch() {
             int capacity=int(budget/frame)-behind-2;
             bool canon=LowerExt(CurrentPath())==L".cr3" && !opts.crxGpu;
             int desired=canon?std::min(8,maxSlots):std::min(5,maxSlots);
-            // Limit concurrent starts until the first burst of CR3 frames has drained.
-            if(canon) desired=std::min(desired,ahead+std::max(0,int(streak_)-4));
+            // Bound concurrent CR3 starts now that entropy decoding can outrun display.
+            if(canon) desired=std::min(desired,ahead+1);
             ahead=std::max(ahead,std::min(desired,capacity));
         }
         if(cfg_.autoHardware && frame){
@@ -2202,8 +2209,11 @@ void App::SchedulePrefetch() {
             PfLog(L"policy ahead=%d unpack=%.1f gpu=%.1f step=%.1f hit=%.2f pressure=%d",
                   ahead,feedback_.unpack,feedback_.gpu,feedback_.interval,feedback_.hits,int(feedback_.pressure));
         }
+        // A cancelled frame may still be leased by the renderer during a jump.
+        if(foreground && frame && budget/frame>=5)budget-=frame;
         if(frame && cache_.Bytes()+2*frame>budget){
             std::vector<std::wstring> keep;
+            if(foreground)keep.push_back(imageKey_);
             for(int n=-behind;n<=ahead;n++){
                 int i=current_+n*(navDir_>=0?1:-1);
                 if(i>=0&&i<int(files_.size()))keep.push_back(CacheKeyFor(files_[i].path,opts));
@@ -2211,6 +2221,9 @@ void App::SchedulePrefetch() {
             cache_.ReserveShared(budget,frame,keep);
         }
     }
+    // Do not put new speculative decodes in front of a foreground miss.
+    // OnDecodeDone fills the window as soon as the requested frame arrives.
+    if(foreground)return;
     // 优先按当前翻页方向铺开，再补反方向与近邻。
     int dir = navDir_ >= 0 ? 1 : -1;
     for (int d = 1; d <= ahead; ++d) {

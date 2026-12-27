@@ -1,4 +1,4 @@
-// Modified by RawLens (2026-12-22). See THIRD_PARTY.md for the changes.
+// Modified by RawLens (2026-12-27). See THIRD_PARTY.md for the changes.
 /* -*- C++ -*-
  * File: crx.cpp
  * Copyright (C) 2018-2019 Alexey Danilchenko
@@ -321,15 +321,14 @@ libraw_inline void crxDecodeSymbolL1(CrxBandParam *param, int32_t doMedianPredic
 {
   if (doMedianPrediction)
   {
-    int32_t symb[4];
-
-    int32_t delta = param->lineBuf0[1] - param->lineBuf0[0];
-    symb[2] = param->lineBuf1[0];
-    symb[0] = symb[1] = delta + symb[2];
-    symb[3] = param->lineBuf0[1];
-
-    param->lineBuf1[1] = symb[(((param->lineBuf0[0] < param->lineBuf1[0]) ^ (delta < 0)) << 1) +
-                              ((param->lineBuf1[0] < param->lineBuf0[1]) ^ (delta < 0))];
+    // Median edge predictor. Clamp left + (top - upper left) to
+    // the two adjacent samples, including ties, without a stack lookup.
+    const int32_t left = param->lineBuf1[0];
+    const int32_t top = param->lineBuf0[1];
+    const int32_t edge = left + (top - param->lineBuf0[0]);
+    const int32_t lo = left < top ? left : top;
+    const int32_t hi = left > top ? left : top;
+    param->lineBuf1[1] = edge < lo ? lo : (edge > hi ? hi : edge);
   }
   else
     param->lineBuf1[1] = param->lineBuf0[1];
@@ -565,8 +564,59 @@ static libraw_inline int crxDecodeLineNoRefPrevLineBody(CrxBandParam *param)
 {
   int32_t i = 0;
 
-  for (; i < param->subbandWidth - 1; i++)
+  // Keep the common nonzero Rice sequence in registers. Commit the reader
+  // before a run, an escape or a buffer boundary so the scalar path can resume.
+  auto &s = param->bitStream;
+  // Top six bits distinguish >=6 zeros, >=3 zeros, and 10xxxx.
+  static constexpr signed char delta[64] = {
+    2,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    -1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+  };
+  const int end = param->subbandWidth - 1;
+  const auto *prev = param->lineBuf0;
+  auto *out = param->lineBuf1;
+  auto *ks = param->lineBuf2;
+  for (; i < end; i++)
   {
+    uint64_t bits = s.bitData;
+    int left = s.bitsLeft;
+    unsigned pos = s.curPos, k = param->kParam;
+    while (i < end && (prev[i+2] | prev[i+1] | out[i]) && k <= 15)
+    {
+      if (left < 24) {
+        if (pos + 8 > s.curBufSize) break;
+        uint64_t word;
+        memcpy(&word, s.mdatBuf + pos, 8);
+#if !LibRawBigEndian
+        word = __builtin_bswap64(word);
+#endif
+        unsigned bytes = (64 - left) >> 3;
+        bits |= word >> left;
+        pos += bytes;
+        left += bytes * 8;
+      }
+      unsigned z = __builtin_clzll(bits | 1ULL);
+      unsigned n = z + 1 + k;
+      if (z >= 41 || n > unsigned(left)) break;
+      unsigned code = (z << k) | (unsigned(bits >> (64 - n)) & ((1u << k) - 1));
+      // For a zero quotient, the suffix MSB alone decides the decrement.
+      int next = int(k) + delta[bits >> 58];
+      if (next < 0) next = 0;
+      bits <<= n;
+      left -= n;
+      next += ks[i+1] > next + 1;
+      k = next < 15 ? next : 15;
+      ks[i] = int(k);
+      out[++i] = -int(code & 1) ^ int(code >> 1);
+    }
+    // The lookahead may contain an unconsumed partial byte.
+    s.bitData = left ? bits & (~uint64_t(0) << (64 - left)) : 0;
+    s.bitsLeft = left;
+    s.curPos = pos;
+    param->kParam = int(k);
+    if (i == end) break;
     if (param->lineBuf0[i + 2] | param->lineBuf0[i + 1] | param->lineBuf1[i])
     {
       uint32_t bitCode = rlRice<true>(param);
@@ -1934,6 +1984,7 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
       CrxPlaneComp *planeComp = tile->comps + planeNumber;
       uint64_t tileMdatOffset = tile->dataOffset + tile->mdatQPDataSize + tile->mdatExtraSize + planeComp->dataOffset;
 
+      if (img->ticket.stale()) return 0;
       // decode single tile
       if (crxSetupSubbandData(img, planeComp, tile, tileMdatOffset))
         return -1;
@@ -1944,7 +1995,7 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
           return -1;
         for (int i = 0; i < tile->height; ++i)
         {
-          if ((i & 31) == 0 && img->ticket.stale()) return 0;
+          if ((i & 3) == 0 && img->ticket.stale()) return 0;
           if (crxIdwt53FilterDecode(planeComp, img->levels - 1, tile->qStep) ||
               crxIdwt53FilterTransform(planeComp, img->levels - 1))
             return -1;
@@ -1963,7 +2014,7 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
 
         for (int i = 0; i < tile->height; ++i)
         {
-          if ((i & 31) == 0 && img->ticket.stale()) return 0;
+          if ((i & 3) == 0 && img->ticket.stale()) return 0;
           int32_t *lineData;
           if (crxDecodeLine(planeComp->subBands->bandParam, planeComp->subBands->bandBuf, &lineData))
             return -1;
@@ -2731,6 +2782,7 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       auto &b=tile.comps[p].subBands[0];
       if(!b.dataSize){bad=1;continue;}
       for(int y=0;y<h;y++){
+        if((y&3)==0 && im.ticket.stale()){bad=1;break;}
         int32_t *line;
         if(crxDecodeLine(b.bandParam,b.bandBuf, &line)){bad=1;break;}
 
@@ -2744,7 +2796,7 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       }
     }catch(...){bad=1;}
     uint32_t stub=0;
-    return !bad&&rlTransform(sharedData,w,h,0,im.nBits,layout,dst,&stub,1);
+    return !bad && !im.ticket.stale() && rlTransform(sharedData,w,h,0,im.nBits,layout,dst,&stub,1);
   }
   // One four-word descriptor per plane/band, followed by shared Q tables
   // or legacy per-row scales. Each plane reserves ten descriptor slots.
@@ -2783,7 +2835,7 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       auto q=tile.qStep?tile.qStep+(b?((b-1)/3):0):nullptr;
       auto out=sharedData+p*w*h+offsets[p*n+b];
       for(int y=0;y<band.height;y++){
-        if((y&31)==0 && im.ticket.stale()){failed=1;break;}
+        if((y&3)==0 && im.ticket.stale()){failed=1;break;}
         if(!band.dataSize){memset(out+y*w,0,band.width*2);continue;}
         int32_t *line;
         if((!q&&band.supportsPartial&&crxUpdateQparam(&band))||
@@ -2804,7 +2856,7 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
       }
     }catch(...){failed=1;}
   }
-  return !failed && rlTransform(coeff.data(),w,h,im.levels,im.nBits,layout,dst,quant.data(),unsigned(quant.size()));
+  return !failed && !im.ticket.stale() && rlTransform(coeff.data(),w,h,im.levels,im.nBits,layout,dst,quant.data(),unsigned(quant.size()));
 }
 
 void LibRaw::crxLoadRaw()
@@ -2822,6 +2874,7 @@ void LibRaw::crxLoadRaw()
 
   std::mutex streamMutex;
   img.ticket = rawlens_job::current();
+  if(img.ticket.stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
   img.streamMutex = &streamMutex;
   img.input = libraw_internal_data.internal_data.input;
 

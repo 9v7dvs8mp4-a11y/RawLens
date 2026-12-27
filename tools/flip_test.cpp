@@ -4,6 +4,7 @@
 static double NowMs(){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 static App* instance;
 struct MenuTest {
+    static void select(App&a,int i){a.SelectFile(i);}
     static int index(App&a){return a.current_;}
     static int count(App&a){return int(a.files_.size());}
     static bool shared(App&a){return bool(a.image_->texture);}
@@ -49,6 +50,36 @@ int wmain(int argc,wchar_t**argv){
     if(!wait(0))return 3;
     int n=MenuTest::count(app);
     if(n<3)return 4;
+    if(getenv("RAWLENS_TEST_REVERSE")){
+        if(n<45)return 9;
+        // Jump across the folder. Keep the real message loop active
+        // before reversing to a distant target. Cache hits count as usual.
+        auto pump=[](int ms){
+            double end=NowMs()+ms;
+            while(NowMs()<end){
+                MSG m;
+                if(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){
+                    if(m.message==WM_QUIT)return false;
+                    DispatchMessageW(&m);
+                }else MsgWaitForMultipleObjects(0,nullptr,FALSE,1,QS_ALLINPUT);
+            }
+            return true;
+        };
+        printf("via,target,lead_ms,ms,shared\n");
+        for(auto pair : {std::pair<int,int>{42,12},{2,32},{40,21},{6,36},
+                         {43,15},{1,27},{39,8},{3,34}}){
+            if(!pump(160))return 10;
+            double start=NowMs();
+            MenuTest::select(app,pair.first);
+            if(!pump(35))return 11;
+            double turn=NowMs();
+            MenuTest::select(app,pair.second);
+            if(!wait(pair.second))return 12;
+            printf("%d,%d,%.3f,%.3f,%d\n",pair.first,pair.second,turn-start,
+                   NowMs()-turn,int(MenuTest::shared(app)));fflush(stdout);
+        }
+        DestroyWindow(h);instance=nullptr;return 0;
+    }
     if(getenv("RAWLENS_TEST_SEEK")){
         // Hammer both directions without waiting for a frame in between.
         for(int target:{n-1,1,n-2,0,n/2,2,n-1,0}){
