@@ -15,7 +15,7 @@ sh third_party/build-libraw.sh
 OUT=${1:-build/RawLens.exe}
 mkdir -p build
 windres src/version.rc -O coff -o build/version.o
-$CXX -std=c++17 -O3 -march=x86-64 -ffp-contract=fast -municode -mwindows -fopenmp -static -static-libgcc -static-libstdc++ \
+$CXX -std=c++17 -O3 -march=x86-64 -ffp-contract=fast -municode -mwindows -s -Wl,--subsystem,windows -fopenmp -static -static-libgcc -static-libstdc++ \
   -DNDEBUG -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
   -Ithird_party/LibRaw-0.22.3 \
   -Ithird_party/zlib-1.3.1 \

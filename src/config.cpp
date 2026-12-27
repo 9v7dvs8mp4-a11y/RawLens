@@ -86,6 +86,8 @@ void Config::Load(const std::wstring &p) {
         bindings[i]=(k>=0&&k<2048)?k:-1;
     }
     showFocus=ReadInt(L"ui",L"showFocus",0,p)!=0;
+    hiddenExif=(ReadInt(L"ui",L"hiddenExifLo",showFocus?0:16,p)&65535) |
+        (uint64_t(ReadInt(L"ui",L"hiddenExifHi",int(defaults>>16),p)&524287)<<16);
     followFocus=ReadInt(L"ui",L"followFocus",0,p)!=0;
     zoomKey=ReadInt(L"shortcuts",L"focusZoom",'Z',p);
     if(!ValidKeepKey(zoomKey)||zoomKey==keepKey)zoomKey='Z';
@@ -148,6 +150,8 @@ void Config::Save(const std::wstring &p) const {
     WriteInt(L"decode", L"cuda", cuda ? 1 : 0, p);
     WriteInt(L"decode", L"autoHardware", autoHardware, p);
     WriteInt(L"ui",L"showFocus",showFocus,p);
+    WriteInt(L"ui",L"hiddenExifLo",int(hiddenExif&65535),p);
+    WriteInt(L"ui",L"hiddenExifHi",int(hiddenExif>>16),p);
     WriteInt(L"ui",L"followFocus",followFocus,p);
     WriteInt(L"shortcuts",L"focusZoom",zoomKey,p);
     WriteInt(L"ui", L"icc", icc, p);

@@ -9,6 +9,7 @@ RawLens 自有代码采用 [GPL-3.0-only](LICENSE)。下列项目保留各自版
 - 2.3.0 修改内附 LibRaw 的 crx.cpp、decoders_dcraw.cpp、nikon_he_decode.cpp、sony_arw6.cpp 与 olympus14.cpp，增加独立数据流锁、解包查表、紧凑缓冲区、分块并行和位流快读。internal/rawlens_job.h 为本地任务取消接口，沿用 LGPL 2.1。
 - 2.3.1 调整 LibRaw 的 crx.cpp，优化 Rice 位流补充窗口，保留原有许可证。
 - 2.3.6 修改 LibRaw 的 crx.cpp，增加非渐进式子带的 Rice 快速读取与预测查表、等价的中值边缘预测，以及分块和逐行取消检查。修改沿用上游许可。
+- 2.3.13 在 LibRaw 的 libraw_types.h、canon.cpp、exif_gps.cpp、nikon.cpp 与 init_close_utils.cpp 内增加拍摄距离字段、读取和清理，修改沿用上游许可。感谢 [ExifTool](https://exiftool.org/) 提供的标签文档和对照工具。本版运行时不依赖 ExifTool 或 Perl。
 - [zlib 1.3.1](https://zlib.net/) 提供压缩数据处理支持。感谢 Jean-loup Gailly 和 Mark Adler。见 [zlib 许可](third_party/zlib-1.3.1/LICENSE)。
 
 本仓库仅收录构建所用的上游源码及相关文档。与 [LibRaw 官方源码包](https://www.libraw.org/data/LibRaw-0.22.3.tar.gz) 对照，RawLens 在 2026-12-22 整理发布时标记了以下改动。

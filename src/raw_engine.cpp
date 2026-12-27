@@ -1,5 +1,6 @@
 #include "internal/rawlens_job.h"
 #include "focus.h"
+#include "distance_meta.h"
 #include "raw_engine.h"
 #include "dcp.h"
 #include "cuda_decode.h"
@@ -126,6 +127,7 @@ static void ExtractExif(LibRaw &raw, const std::wstring &path, ExifInfo &e,const
     const auto &SI = raw.imgdata.shootinginfo;
 
     ReadFocus(raw.imgdata,e,path,extra);
+    e.focusDistance=distance_meta::read(raw.imgdata);
     e.fileName = FileNameOf(path);
     e.folder = ParentDir(path);
     e.ext = LowerExt(path);

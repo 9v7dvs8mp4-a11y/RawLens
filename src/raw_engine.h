@@ -30,6 +30,7 @@ struct DecodeOptions {
 
 struct FocusBox {float x,y,w,h; bool confirmed;};
 struct ExifInfo {
+    std::wstring focusDistance;
     std::vector<FocusBox> focus;
     bool embeddedPreview=false;
     std::wstring camera;

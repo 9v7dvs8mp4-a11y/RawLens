@@ -1,11 +1,33 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.3.6</h1>
+<h1 align="center">RawLens 2.3.13</h1>
+
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-**[下载 RawLens 2.3.6 Windows x64](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.3.6/RawLens-2.3.6.exe)** · [发布页与源码包](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/tag/v2.3.6)
+**[下载 Windows x64 单文件 EXE](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.3.13/RawLens-2.3.13.exe)** · [下载独立源码 ZIP](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.3.13/RawLens-2.3.13-source.zip) · [查看发布页](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/tag/v2.3.13)
+
+## 从 2.3.6 升级到 2.3.13
+
+从 2.3.6 升级后，可以在「设置 → 自定义 EXIF 信息」里选择 **35 项**侧栏信息。想核对鸟眼是否合焦，可以同时显示对焦记录和对焦距离。修改后立即生效，无需重新显影。
+
+Windows x64 单文件从 **6.73 MiB 降至 4.50 MiB**，缩小 **33.2%**。对焦距离由原生 C++ 随 RAW 元数据一起读取，无需额外安装软件。
+
+佳能显示距离区间，尼康显示机内记录，索尼标明估算。59 份 RAW 对照中有 35 份显示距离或无限远，24 份显示“未记录”。全部与旧解析器一致。
+
+| 45 张佳能 CR3 连续翻图 | 2.3.6 | 2.3.13 |
+|---|---:|---:|
+| 平均等待 | 50.61 ms | 51.31 ms |
+| 按平均等待折算 | 19.76 张/秒 | 19.49 张/秒 |
+| 中位数 | 49.00 ms | 48.86 ms |
+| P95 | 82.33 ms | 82.40 ms |
+| 最慢一帧 | 93.59 ms | 92.70 ms |
+| 超过 100 ms | 0 / 352 | 0 / 352 |
+
+两版各预热一轮，再交叉测试八轮。2.3.13 平均多用 0.70 ms（约 1.4%），P95 相差 0.08 ms。此次测试没有显示连续翻图提速。
+
+[完整改进与测试条件](docs/2.3.13.md) · [翻图原始数据](docs/2.3.6-vs-2.3.13.csv) · [距离对照](docs/2.3.13-distance.csv)
 
 ## 从 2.2.1 升级到 2.3.6
 

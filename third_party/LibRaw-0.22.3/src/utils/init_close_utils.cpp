@@ -158,6 +158,7 @@ void LibRaw::recycle()
 
 #undef FREE
 
+  ZERO(imgdata.capture_distance);
   ZERO(imgdata.sizes);
   imgdata.sizes.raw_inset_crops[0].cleft = imgdata.sizes.raw_inset_crops[1].cleft = 0xffff;
   imgdata.sizes.raw_inset_crops[0].ctop  = imgdata.sizes.raw_inset_crops[1].ctop = 0xffff;

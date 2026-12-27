@@ -839,7 +839,14 @@ void LibRaw::parseCanonMakernotes(unsigned tag, unsigned type, unsigned len, uns
     get2();
 
     imCommon.FlashEC = _CanonConvertEV((signed short)get2());
-    fseek(ifp, 8 - 32, SEEK_CUR);
+    // ShotInfo words 19 and 20 are upper and lower bounds in centimetres.
+    if (type == 3 && len >= 21 && !imgdata.capture_distance.far_cm) {
+      fseek(ifp, 6, SEEK_CUR);
+      imgdata.capture_distance.far_cm = get2();
+      imgdata.capture_distance.near_cm = get2();
+      fseek(ifp, 8 - 42, SEEK_CUR);
+    } else
+      fseek(ifp, 8 - 32, SEEK_CUR);
     if ((tempAp = get2()) != 0x7fff)
       ilm.CurAp = _CanonConvertAperture(tempAp);
     if (ilm.CurAp < 0.7f) {
@@ -921,6 +928,16 @@ void LibRaw::parseCanonMakernotes(unsigned tag, unsigned type, unsigned len, uns
     filters = 0x61616161;
 
   } else if (tag == 0x0093) {
+    // FileInfo may be the only nonzero range, notably on EOS M.
+    if (type == 3 && len >= 22) {
+      fseek(ifp, 40, SEEK_CUR);
+      unsigned upper=get2(), lower=get2();
+      if (upper && lower) {
+        imgdata.capture_distance.far_cm=upper;
+        imgdata.capture_distance.near_cm=lower;
+      }
+      fseek(ifp, -44, SEEK_CUR);
+    }
     if (!imCanon.RF_lensID) {
       fseek(ifp, 0x03d<<1, SEEK_CUR);
       imCanon.RF_lensID = get2();

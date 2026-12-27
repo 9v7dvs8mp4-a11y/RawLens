@@ -3,6 +3,7 @@
 #include "cuda_decode.h"
 #include "dx_decode.h"
 #include <windowsx.h>
+#include <functional>
 #include <dxgi1_4.h>
 #include <shlobj.h>
 #include <cwctype>
@@ -15,6 +16,15 @@
 
 namespace {
 
+// Stable IDs for saved EXIF visibility.
+constexpr const wchar_t* fields[]={
+    L"焦距",L"光圈",L"快门",L"ISO",L"对焦记录",L"解码引擎",L"RAW 解包 · U",
+    L"显卡",L"显示路径",L"颜色配置",L"AgX 增益",
+        L"相机", L"镜头", L"拍摄时间", L"输出尺寸", L"传感器尺寸", L"位深",
+        L"压缩", L"色彩空间", L"曝光模式", L"测光模式", L"大小", L"格式",
+        L"文件夹", L"机身序列", L"镜头序列", L"软件", L"GPS", L"DNG 版本",
+        L"原始文件名", L"文件",L"35mm 等效",L"作者",L"版权",L"对焦距离"};
+static_assert(sizeof(fields)/sizeof(fields[0])==35);
 constexpr float kPanelW = 340.0f;
 constexpr float kTopH = 52.0f;
 constexpr float kStripH = 88.0f;
@@ -600,7 +610,7 @@ void App::UpdateLayout() {
 
     L.histCard = D2D1::RectF(px0, L.panel.top + 68.0f, px1, L.panel.top + 216.0f);
     L.exposureCard = D2D1::RectF(px0, L.histCard.bottom + 38.0f, px1,
-                                 L.histCard.bottom + 142.0f);
+                                 L.histCard.bottom + (cfg_.exposureCount()>2?142.f:cfg_.exposureCount()?90.f:0.f));
     L.metaCard = D2D1::RectF(px0, L.exposureCard.bottom + 34, px1, starTop - 12);
     L.metaArea = D2D1::RectF(px0+13,L.metaCard.top+8,px1-13,L.metaCard.bottom-8);
 
@@ -840,6 +850,7 @@ HMENU App::BuildMenu(int group){
             AppendMenuW(keys,MF_STRING,RESET_KEYS,L"恢复默认快捷键");
             AppendMenuW(menu,MF_POPUP,UINT_PTR(keys),L"自定义快捷键");
         }
+        add(2038,L"自定义 EXIF 信息…");
         add(SHOW_AF,L"显示对焦点",cfg_.showFocus);
         add(FOLLOW_AF,L"放大后翻图跟随对焦点（100%）",cfg_.followFocus);
         line();
@@ -855,6 +866,46 @@ HMENU App::BuildMenu(int group){
 
 static const wchar_t* menuNames[]={L"文件",L"查看",L"筛选",L"解码",L"色彩",L"设置"};
 
+namespace {
+thread_local HMENU activeSettings;
+thread_local std::function<int(int)> toggleSetting;
+int settingAt(HMENU menu,POINT pt){
+    for(int i=0;i<GetMenuItemCount(menu);++i){
+        if(auto sub=GetSubMenu(menu,i)){
+            int id=settingAt(sub,pt);
+            if(id)return id;
+        }else{
+            RECT r{};
+            if(GetMenuItemRect(nullptr,menu,i,&r)&&PtInRect(&r,pt))
+                return GetMenuItemID(menu,i);
+        }
+    }
+    return 0;
+}
+void refreshChecks(HMENU menu){
+    for(int i=0;i<GetMenuItemCount(menu);++i){
+        if(auto sub=GetSubMenu(menu,i))refreshChecks(sub);
+        else{
+            int id=GetMenuItemID(menu,i);
+            int on=toggleSetting(-id);
+            if(on>=0)CheckMenuItem(menu,i,MF_BYPOSITION|(on?MF_CHECKED:MF_UNCHECKED));
+        }
+    }
+}
+LRESULT CALLBACK settingsFilter(int code,WPARAM w,LPARAM l){
+    auto msg=reinterpret_cast<MSG*>(l);
+    if(code==MSGF_MENU && activeSettings && msg->message==WM_LBUTTONUP){
+        int id=settingAt(activeSettings,msg->pt);
+        if(id>0&&toggleSetting(id)>=0){
+            refreshChecks(activeSettings);
+            auto popup=WindowFromPoint(msg->pt);
+            if(popup)InvalidateRect(popup,nullptr,FALSE);
+            return TRUE;
+        }
+    }
+    return CallNextHookEx(nullptr,code,w,l);
+}
+}
 void App::ShowMenu(int group){
     if(menuOpen_!=-1)return;
     HMENU menu=group==6?CreatePopupMenu():BuildMenu(group);
@@ -871,7 +922,23 @@ void App::ShowMenu(int group){
     POINT pt{LONG(r.left*scale),LONG((r.bottom+5)*scale)};
     ClientToScreen(hwnd_,&pt);
     auto original=CurrentPath();
+    HHOOK hook=nullptr;
+    if(group==5||group==6){
+        activeSettings=group==5?menu:GetSubMenu(menu,5);
+        toggleSetting=[this](int action)->int{
+            int id=abs(action);
+            if((id<2000||id>2037)&&id!=SHOW_AF&&id!=FOLLOW_AF&&id!=PREFETCH)return -1;
+            if(action>0){Execute(id);return 1;}
+            if(id==SHOW_AF)return cfg_.showFocus;
+            if(id==FOLLOW_AF)return cfg_.followFocus;
+            if(id==PREFETCH)return cfg_.prefetch;
+            return id<2035?int(cfg_.visible(id-2000)):-1;
+        };
+        hook=SetWindowsHookExW(WH_MSGFILTER,settingsFilter,nullptr,GetCurrentThreadId());
+    }
     int cmd=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_LEFTALIGN,pt.x,pt.y,hwnd_,nullptr);
+    if(hook)UnhookWindowsHookEx(hook);
+    activeSettings=nullptr;toggleSetting={};
     DestroyMenu(menu);
     menuOpen_=-1;
     ClearHover();
@@ -931,7 +998,61 @@ bool App::HandleShortcut(int key,bool repeat){
     return chord==(Alt|VK_F4);
 }
 
+static void drawPanelGlass(Renderer& ren_,D2D1_RECT_F r,D2D1_COLOR_F tint,bool plot){
+    using D2D1::ColorF;
+    constexpr float radius=19.f;
+    auto inset=[&](float d,float dy=0.f){
+        return D2D1::RectF(r.left+d,r.top+d+dy,r.right-d,r.bottom-d+dy);
+    };
+    ren_.FillRound(inset(-2,3),radius+2,ColorF(0,.09f));
+    ren_.FillRound(inset(-.5f,1.5f),radius+.5f,ColorF(0,.21f));
+    ren_.FillRound(r,radius,ColorF(0x10131b,.72f));
+    ren_.Gradient(plot?Renderer::GlassPlot:Renderer::GlassTint,r,radius,{
+        {0,Alpha(tint,plot?.27f:.49f)},{.26f,ColorF(0x374458,plot?.17f:.36f)},
+        {.56f,ColorF(0x212635,.41f)},{.84f,Alpha(tint,plot?.16f:.33f)},
+        {1,ColorF(0x4d4960,plot?.12f:.24f)}},true);
+    ren_.Reflection(Renderer::Sky,r,radius);
+    ren_.Reflection(Renderer::Violet,r,radius);
+    ren_.Gradient(Renderer::GlassSheen,r,radius,{
+        {0,ColorF(0xf3faff,.06f)},{.18f,ColorF(0xdceaff,.018f)},
+        {.64f,ColorF(0,.065f)},{.91f,ColorF(0,.11f)},
+        {1,ColorF(0xa4caff,.05f)}});
+    ren_.Reflection(Renderer::Pearl,r,radius);
+    ren_.Gradient(Renderer::InnerEdge,inset(1),radius-1,{
+        {0,ColorF(0xcbecff,.24f)},{.22f,ColorF(0xffffff,.02f)},
+        {.53f,ColorF(0,.17f)},{.83f,ColorF(0x9ebaff,.05f)},
+        {1,ColorF(0xe2dfff,.2f)}},false,true);
+    ren_.Gradient(Renderer::GlassEdge,r,radius,{
+        {0,ColorF(0xf9fdff,.79f)},{.16f,ColorF(0xc7eaff,.32f)},
+        {.38f,ColorF(0xe9f0ff,.09f)},{.64f,ColorF(0xffffff,.12f)},
+        {.89f,ColorF(0xb7baf9,.30f)},{1,ColorF(0xf4ebff,.63f)}},false,true);
+}
+
+#include "exif_panel.h"
+
 void App::Execute(int cmd){
+    if(cmd==2038){
+        auto r=layout_.menus[5];
+        float scale=ren_.Dpi()/96.f;
+        POINT pt{LONG(r.left*scale),LONG((r.bottom+5)*scale)};
+        ClientToScreen(hwnd_,&pt);
+        ExifPanel::open(hwnd_,pt,ren_.Dpi(),PreviewTint(current_,0x3c475f),[this](int id){
+            if(id)Execute(id);
+            return cfg_.hiddenExif;
+        });
+        return;
+    }
+    if(cmd>=2000 && cmd<=2037){
+        if(cmd<2035)cfg_.hiddenExif^=1ull<<(cmd-2000);
+        else if(cmd==2035)cfg_.hiddenExif=0;
+        else if(cmd==2036)cfg_.hiddenExif=(1ull<<35)-1;
+        else cfg_.hiddenExif=Config::defaults^(cfg_.showFocus?16ull:0ull);
+        panelScroll_=0;
+        SaveConfig();
+        UpdateLayout();
+        InvalidateRect(hwnd_,nullptr,FALSE);
+        return;
+    }
     if(cmd>=CAPTURE_KEY && cmd<CAPTURE_KEY+countKeys){
         Toast(std::wstring(L"请按下新快捷键 · ")+shortcuts[cmd-CAPTURE_KEY].name+L"  （Esc 取消）",30000);
         captureSlot_=cmd-CAPTURE_KEY;
@@ -1287,33 +1408,7 @@ D2D1_COLOR_F App::PreviewTint(int idx,UINT32 fallback) const {
 }
 
 void App::PaintPanelGlass(D2D1_RECT_F r,D2D1_COLOR_F tint,bool plot){
-    using D2D1::ColorF;
-    constexpr float radius=19.f;
-    auto inset=[&](float d,float dy=0.f){
-        return D2D1::RectF(r.left+d,r.top+d+dy,r.right-d,r.bottom-d+dy);
-    };
-    ren_.FillRound(inset(-2,3),radius+2,ColorF(0,.09f));
-    ren_.FillRound(inset(-.5f,1.5f),radius+.5f,ColorF(0,.21f));
-    ren_.FillRound(r,radius,ColorF(0x10131b,.72f));
-    ren_.Gradient(plot?Renderer::GlassPlot:Renderer::GlassTint,r,radius,{
-        {0,Alpha(tint,plot?.27f:.49f)},{.26f,ColorF(0x374458,plot?.17f:.36f)},
-        {.56f,ColorF(0x212635,.41f)},{.84f,Alpha(tint,plot?.16f:.33f)},
-        {1,ColorF(0x4d4960,plot?.12f:.24f)}},true);
-    ren_.Reflection(Renderer::Sky,r,radius);
-    ren_.Reflection(Renderer::Violet,r,radius);
-    ren_.Gradient(Renderer::GlassSheen,r,radius,{
-        {0,ColorF(0xf3faff,.06f)},{.18f,ColorF(0xdceaff,.018f)},
-        {.64f,ColorF(0,.065f)},{.91f,ColorF(0,.11f)},
-        {1,ColorF(0xa4caff,.05f)}});
-    ren_.Reflection(Renderer::Pearl,r,radius);
-    ren_.Gradient(Renderer::InnerEdge,inset(1),radius-1,{
-        {0,ColorF(0xcbecff,.24f)},{.22f,ColorF(0xffffff,.02f)},
-        {.53f,ColorF(0,.17f)},{.83f,ColorF(0x9ebaff,.05f)},
-        {1,ColorF(0xe2dfff,.2f)}},false,true);
-    ren_.Gradient(Renderer::GlassEdge,r,radius,{
-        {0,ColorF(0xf9fdff,.79f)},{.16f,ColorF(0xc7eaff,.32f)},
-        {.38f,ColorF(0xe9f0ff,.09f)},{.64f,ColorF(0xffffff,.12f)},
-        {.89f,ColorF(0xb7baf9,.30f)},{1,ColorF(0xf4ebff,.63f)}},false,true);
+    drawPanelGlass(ren_,r,tint,plot);
 }
 
 void App::PaintPanel(int unkept) {
@@ -1381,17 +1476,17 @@ void App::PaintPanel(int unkept) {
                         theme.dim2);
     }
 
+    if(int count=cfg_.exposureCount()){
     // 曝光
     ren_.Text(D2D1::RectF(px0, layout_.exposureCard.top - 26, px1, layout_.exposureCard.top - 2),
               L"曝光", Renderer::F12, theme.dim);
     const auto& exposure=layout_.exposureCard;
     PaintPanelGlass(exposure,tint);
     float mx=(px0+px1)/2,my=(exposure.top+exposure.bottom)/2;
-    ren_.Line(mx,exposure.top+10,mx,exposure.bottom-10,D2D1::ColorF(0xffffff,.11f));
-    ren_.Line(px0+12,my,px1-12,my,D2D1::ColorF(0xffffff,.11f));
+    if(count>1)ren_.Line(mx,exposure.top+10,mx,count==3?my:exposure.bottom-10,D2D1::ColorF(0xffffff,.11f));
+    if(count>2)ren_.Line(px0+12,my,px1-12,my,D2D1::ColorF(0xffffff,.11f));
     // Draw the four exposure symbols as small vector strokes at device-independent sizes.
-    int symbol=0;
-    auto expCard = [&](const D2D1_RECT_F &r, const std::wstring &label, const std::wstring &val) {
+    auto expCard = [&](int symbol,const D2D1_RECT_F &r, const std::wstring &label, const std::wstring &val) {
 
         float x=r.left+20,y=(r.top+r.bottom)*.5f;
         auto c=D2D1::ColorF(0xd7e6fa,.92f);
@@ -1413,29 +1508,24 @@ void App::PaintPanel(int unkept) {
             for(int k=0;k<4;++k)ren_.FillRound(D2D1::RectF(x-8+k*4.5f,y+3-k*3.5f,
                 x-5+k*4.5f,y+7),1.5f,c);
         }
-        ++symbol;
+
         ren_.Text(D2D1::RectF(r.left+37,r.top+6,r.right-6,r.top+22),label,Renderer::F10,theme.dim);
         ren_.Text(D2D1::RectF(r.left+37,r.top+22,r.right-6,r.bottom-3),
                   FitText(ren_,val.empty()?L"—":val,Renderer::F13,RW(r)-43),Renderer::F13,theme.text);
     };
-    float eg = 0.0f;
-    float cw = (RW(layout_.exposureCard) - eg) * 0.5f;
-    float ch = (RH(layout_.exposureCard) - eg) * 0.5f;
-    expCard(D2D1::RectF(layout_.exposureCard.left, layout_.exposureCard.top,
-                        layout_.exposureCard.left + cw, layout_.exposureCard.top + ch),
-            L"焦距", ex.focal);
-    expCard(D2D1::RectF(layout_.exposureCard.left + cw + eg, layout_.exposureCard.top,
-                        layout_.exposureCard.right, layout_.exposureCard.top + ch),
-            L"光圈", ex.aperture);
-    expCard(D2D1::RectF(layout_.exposureCard.left, layout_.exposureCard.top + ch + eg,
-                        layout_.exposureCard.left + cw, layout_.exposureCard.bottom),
-            L"快门", ex.shutter);
-    expCard(D2D1::RectF(layout_.exposureCard.left + cw + eg, layout_.exposureCard.top + ch + eg,
-                        layout_.exposureCard.right, layout_.exposureCard.bottom),
-            L"ISO", ex.iso);
-
+    const std::wstring* vals[]={&ex.focal,&ex.aperture,&ex.shutter,&ex.iso};
+    int slot=0;
+    for(int i=0;i<4;i++)if(cfg_.visible(i)){
+        bool half=slot/2*2+1<count;
+        expCard(i,D2D1::RectF(slot%2?mx:px0,slot<2?exposure.top:my,
+            half && !(slot%2)?mx:px1,slot<2 && count>2?my:exposure.bottom),fields[i],*vals[i]);
+        ++slot;
+    }
+    }
+    if((cfg_.hiddenExif|15)!=((1ull<<35)-1)){
     PaintPanelGlass(layout_.metaCard,tint);
     PaintPanelMeta();
+    }
 
 
     TagInfo tag;
@@ -1481,7 +1571,7 @@ void App::PaintPanelMeta() {
     panelScroll_ = ClampF(panelScroll_, 0.0f, maxScroll);
     if (rows.empty()) {
         ren_.Text(D2D1::RectF(px0, layout_.metaArea.top + 4, px1, layout_.metaArea.top + 24),
-                  loading_ ? L"正在读取 EXIF…" : L"无 EXIF 信息", Renderer::F11, theme.dim2);
+                  loading_ ? L"正在读取 EXIF…" : L"没有可显示的已选信息", Renderer::F11, theme.dim2);
         return;
     }
     ren_.PushClip(layout_.metaArea);
@@ -1639,8 +1729,9 @@ std::vector<std::pair<std::wstring, std::wstring>> App::BuildBasicRows() const {
     }
     if (image_ && !CurrentPath().empty() &&
         _wcsicmp(imagePath_.c_str(), CurrentPath().c_str()) == 0) {
+        if(cfg_.visible(34))m[L"对焦距离"]=image_->exif.focusDistance.empty()?L"未记录":image_->exif.focusDistance;
         auto &af=image_->exif.focus;
-        if(cfg_.showFocus)out.emplace_back(L"对焦记录",af.empty()?L"无可用位置":(af.front().confirmed?L"合焦区域 × ":L"参考位置 × ")+std::to_wstring(af.size()));
+        if(cfg_.visible(4))out.emplace_back(L"对焦记录",af.empty()?L"无可用位置":(af.front().confirmed?L"合焦区域 × ":L"参考位置 × ")+std::to_wstring(af.size()));
         if(image_->exif.embeddedPreview){
             out.emplace_back(L"解码引擎",L"机内 JPEG 预览 · RAW 压缩暂不支持");
         }else{
@@ -1664,14 +1755,13 @@ std::vector<std::pair<std::wstring, std::wstring>> App::BuildBasicRows() const {
         }
     }
         }
-    static const wchar_t *order[] = {
-        L"相机", L"镜头", L"拍摄时间", L"输出尺寸", L"传感器尺寸", L"位深",
-        L"压缩", L"色彩空间", L"曝光模式", L"测光模式", L"大小", L"格式",
-        L"文件夹", L"机身序列", L"镜头序列", L"软件", L"GPS", L"DNG 版本",
-        L"原始文件名", L"文件"};
-    for (auto *k : order) {
-        auto it = m.find(k);
-        if (it != m.end() && !it->second.empty()) out.emplace_back(it->first, it->second);
+    for(auto &r:out)m[r.first]=r.second;
+    out.clear();
+    for(int index=4;index<35;index++){
+        int i=index==13?34:index>13?index-1:index;
+        if(!cfg_.visible(i))continue;
+        auto it=m.find(fields[i]);
+        if(it!=m.end()&&!it->second.empty())out.emplace_back(*it);
     }
     return out;
 }

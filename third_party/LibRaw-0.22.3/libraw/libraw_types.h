@@ -1128,6 +1128,11 @@ typedef unsigned long long UINT64;
 	libraw_thumbnail_list_t thumbs_list;
     libraw_rawdata_t rawdata;
     void *parent_class;
+    // RawLens: optional metadata from existing tag readers, zero means absent.
+    struct {
+      unsigned short near_cm, far_cm, nikon_value, nikon_kind;
+      double subject_m;
+    } capture_distance;
   } libraw_data_t;
 
   struct fuji_q_table

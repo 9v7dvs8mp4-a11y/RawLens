@@ -26,6 +26,7 @@ struct Theme {
 class Renderer {
 public:
     bool Init(HWND hwnd);
+    void UseWindowTarget(){legacy_=true;}
     void Shutdown();
     bool EnsureTarget();
     void DiscardDeviceResources();

@@ -239,20 +239,10 @@ int PhysicalCoreCount() {
 }
 
 std::wstring GetConfigDir(const wchar_t *fileName) {
-    std::wstring local = JoinPath(ExeDir(), fileName);
-    DWORD attr = GetFileAttributesW(local.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES) return local;
-    std::wstring appDir = AppDataDir();
-    std::wstring alt = JoinPath(appDir, fileName);
-    if (GetFileAttributesW(alt.c_str()) != INVALID_FILE_ATTRIBUTES) return alt;
-    // 可移植优先：尝试写在 exe 同目录
-    HANDLE h = CreateFileW(local.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        CloseHandle(h);
-        DeleteFileW(local.c_str());
-        return local;
-    }
-    EnsureDir(appDir);
-    return alt;
+    auto base=AppDataDir();
+    EnsureDir(base);
+    auto target=JoinPath(base,fileName);
+    if(GetFileAttributesW(target.c_str())==INVALID_FILE_ATTRIBUTES)
+        CopyFileW(JoinPath(ExeDir(),fileName).c_str(),target.c_str(),TRUE);
+    return target;
 }

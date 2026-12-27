@@ -198,6 +198,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        HWND popup=GetActiveWindow();
+        if(popup && msg.message>=WM_KEYFIRST && msg.message<=WM_KEYLAST){
+            wchar_t cls[64]{};
+            GetClassNameW(popup,cls,64);
+            if(!wcscmp(cls,L"RawLensExifPanel")&&IsDialogMessageW(popup,&msg))continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

@@ -173,6 +173,13 @@ void LibRaw::parse_exif(INT64 base)
       if (!strncmp(imgdata.lens.Lens, "----", 4))
         imgdata.lens.Lens[0] = '\0';
       break;
+    case 0x9206: // EXIF SubjectDistance
+      if (type == 5 && len == 1) {
+        unsigned num = get4(), den = get4();
+        if (den && num) imgdata.capture_distance.subject_m =
+            num == 0xffffffffu ? -1.0 : double(num) / den;
+      }
+      break;
     case 0x9205:
       imgdata.lens.EXIF_MaxAp = libraw_powf64l(2.0f, getrealf(type) / 2.0f);
       break;

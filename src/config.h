@@ -16,6 +16,10 @@ struct Config {
     bool autoHardware = true;
     bool icc = true, dcp = false, crx = false, xtrans = false;
     bool showFocus=false,followFocus=false;
+    static constexpr uint64_t defaults=(7ull<<31)|16;
+    uint64_t hiddenExif=defaults;
+    bool visible(int i)const{return !(hiddenExif&(1ull<<i));}
+    int exposureCount()const{return visible(0)+visible(1)+visible(2)+visible(3);}
     int zoomKey='Z';
     std::array<int,48> bindings = []{ std::array<int,48> a; a.fill(-1); return a; }();
     int keepKey = 'Q';

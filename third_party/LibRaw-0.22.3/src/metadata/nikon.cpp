@@ -70,6 +70,21 @@ static const uchar xlat[2][256] = {
 void LibRaw::processNikonLensData(uchar *LensData, unsigned len)
 {
 
+  // RawLens: read the distance from the same LensData record as the lens ID.
+  // Offsets exclude the four-byte version prefix.
+  auto &dist = imgdata.capture_distance;
+  if (len == 15 || len == 16) {
+    dist.nikon_kind = 1;
+    dist.nikon_value = LensData[len == 15 ? 5 : 6];
+  } else if (len == 58 || len == 108) {
+    if (len == 108 && sget2(LensData + 0x2c)) {
+      dist.nikon_kind = 2;
+      dist.nikon_value = sget2(LensData + 0x4a);
+    } else if (LensData[7]) {
+      dist.nikon_kind = 1;
+      dist.nikon_value = LensData[7];
+    }
+  }
   ushort i=0;
   if (imgdata.lens.nikon.LensType & 0x80) {
     strcpy (ilm.LensFeatures_pre, "AF-P");
@@ -816,7 +831,7 @@ ck_block = (uchar *)malloc(ShotInfo_len);
         break;
       case 800:
       case 801:
-        LensData_len = 58;
+        LensData_len = len >= 80 ? 108 : 58;
         break;
       case 802:
         LensData_len = 108;
@@ -824,8 +839,18 @@ ck_block = (uchar *)malloc(ShotInfo_len);
       }
       if (LensData_len)
       {
+        if (len < 4 || (LensData_len == 108 ? 76u : LensData_len) > len - 4) {
+          LensData_len = 0;
+          fseek(ifp, save, SEEK_SET);
+          continue;
+        }
         LensData_buf = (uchar *)calloc(LensData_len+1,1);
-        fread(LensData_buf, LensData_len, 1, ifp);
+        const unsigned available = MIN(LensData_len, len - 4);
+        if (!LensData_buf || fread(LensData_buf, 1, available, ifp) != available) {
+          free(LensData_buf);
+          LensData_buf = 0;
+          LensData_len = 0;
+        }
       }
     }
     else if (tag == 0x00a0)

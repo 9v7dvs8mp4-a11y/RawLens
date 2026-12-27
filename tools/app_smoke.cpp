@@ -2,6 +2,114 @@
 #include "menu_skin.h"
 static App* instance;
 struct MenuTest {
+    static void report(App& a){
+        auto i=a.image_;
+        printf("%s %dx%d %s ",NarrowUtf8(FileNameOf(a.imagePath_)).c_str(),i->w,i->h,i->exif.embeddedPreview?"PREVIEW":"RAW");
+    }
+    static std::wstring distance(App& a){
+        for(auto &r:a.BuildBasicRows())if(r.first==L"对焦距离" && r.second!=L"等待读取…")return r.second;
+        return L"";
+    }
+    static int exif(App& a){
+        auto img=a.image_;
+        int generation=a.decodeGen_.load();
+        a.Execute(2036);
+        if(!a.BuildBasicRows().empty() || a.cfg_.exposureCount())return 81;
+        for(int i=0;i<35;i++){
+            a.Execute(2000+i);
+            if(!a.cfg_.visible(i))return 82;
+            Config saved;saved.Load(a.configPath_);
+            if(saved.hiddenExif!=a.cfg_.hiddenExif||!saved.visible(i))return 83;
+            if(i==11 && a.BuildBasicRows().size()!=1)return 84;
+            a.Execute(2000+i);
+        }
+        a.Execute(2035);
+        if(a.cfg_.hiddenExif||a.BuildBasicRows().empty())return 85;
+        a.Execute(2037);
+        if(img!=a.image_||generation!=a.decodeGen_.load())return 86;
+        puts("35 EXIF menu items, persistence and no redecode OK");
+        return 0;
+    }
+    static int sticky(App& a){
+        POINT old{};GetCursorPos(&old);
+        ShowWindow(a.hwnd_,SW_SHOW);SetForegroundWindow(a.hwnd_);
+        SetTimer(a.hwnd_,772,250,[](HWND h,UINT,UINT_PTR id,DWORD){
+            KillTimer(h,id);
+            HWND win=nullptr;
+            while((win=FindWindowExW(nullptr,win,L"#32768",nullptr))){
+                if(GetWindowThreadProcessId(win,nullptr)!=GetCurrentThreadId())continue;
+                HMENU m=(HMENU)SendMessageW(win,MN_GETHMENU,0,0);
+                RECT r{};
+                if(GetMenuItemID(m,1)!=2038||!GetMenuItemRect(nullptr,m,1,&r))break;
+                if(click(win,{r.left+16,r.top+6}))return;
+            }
+            EndMenu();
+        });
+        a.ShowMenu(5);
+        HWND panel=GetActiveWindow();
+        if(!GetDlgItem(panel,2034))return 91;
+        auto before=a.cfg_.hiddenExif;
+        auto gen=a.decodeGen_.load();
+        auto pump=[](){
+            auto stop=GetTickCount64()+140;
+            do{MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){
+                TranslateMessage(&m);DispatchMessageW(&m);
+            } Sleep(5);}while(GetTickCount64()<stop);
+        };
+        pump();
+        auto capture=[&](const char* name){
+            if(!getenv("RAWLENS_CAPTURE_PANEL"))return;
+            RECT r;GetClientRect(panel,&r);
+            HDC src=GetDC(panel),dc=CreateCompatibleDC(src);
+            BITMAPINFO bi{};bi.bmiHeader={sizeof(BITMAPINFOHEADER),r.right,-r.bottom,1,32,BI_RGB};
+            void* pixels=nullptr;
+            auto bm=CreateDIBSection(src,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
+            auto prev=SelectObject(dc,bm);
+            BitBlt(dc,0,0,r.right,r.bottom,src,0,0,SRCCOPY);GdiFlush();
+            if(auto f=fopen(name,"wb")){
+                fwrite(&r,sizeof(r),1,f);fwrite(pixels,4,r.right*r.bottom,f);fclose(f);
+            }
+            SelectObject(dc,prev);DeleteObject(bm);DeleteDC(dc);ReleaseDC(panel,src);
+        };
+        for(int i:{34,31,34,31}){
+            HWND ctrl=GetDlgItem(panel,2000+i);
+            RECT r{};GetWindowRect(ctrl,&r);
+            bool on=a.cfg_.visible(i);
+            POINT pos{r.left+8,r.top+8};
+            if(WindowFromPoint(pos)!=ctrl||!(GetWindowLongW(ctrl,GWL_STYLE)&BS_OWNERDRAW))return 92;
+            SetCursorPos(pos.x,pos.y);
+            INPUT in{};in.mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
+            SendInput(1,&in,sizeof(in));pump();
+            capture("build/pressed.raw");
+            in.mi.dwFlags=MOUSEEVENTF_LEFTUP;
+            SendInput(1,&in,sizeof(in));
+            pump();
+            printf("id=%d was=%d now=%d checked=%u active=%d\n",i,on,a.cfg_.visible(i),IsDlgButtonChecked(panel,2000+i),GetActiveWindow()==panel);
+            if(!IsWindow(panel)||a.cfg_.visible(i)==on||!!IsDlgButtonChecked(panel,2000+i)==on)return 93;
+        }
+        puts("4 consecutive clicks OK");
+        capture("build/panel.raw");
+        for(int i=0;i<35;i++){
+            auto ctrl=GetDlgItem(panel,2000+i);
+            if(!ctrl)return 94;
+            SendMessageW(ctrl,BM_CLICK,0,0);
+            Config saved;saved.Load(a.configPath_);
+            if(saved.hiddenExif!=a.cfg_.hiddenExif||!!IsDlgButtonChecked(panel,2000+i)!=saved.visible(i))return 95;
+            SendMessageW(ctrl,BM_CLICK,0,0);
+        }
+        POINT pt{20,620};ClientToScreen(a.hwnd_,&pt);
+        if(!click(a.hwnd_,pt))return 96;
+        pump();SetCursorPos(old.x,old.y);
+        printf("closed %d mask restored %d generation stable %d\n",!IsWindow(panel),a.cfg_.hiddenExif==before,gen==a.decodeGen_.load());
+        return !IsWindow(panel)&&before==a.cfg_.hiddenExif&&gen==a.decodeGen_.load()?0:97;
+    }
+    static bool click(HWND h,POINT pt){
+        if(!h||WindowFromPoint(pt)!=h)return false;
+        SetCursorPos(pt.x,pt.y);
+        INPUT in[2]{};
+        in[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;in[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+        return SendInput(2,in,sizeof(INPUT))==2;
+    }
     static int detect(App& a){
         printf("cores=%d RAM=%d VRAM=%d GPU=%d prefetch=%d/%d thumbs=%d\n",
           a.cores_,a.ramMB_,a.vramMB_,a.cfg_.cuda,a.cfg_.prefetchAhead,a.cfg_.prefetchBehind,a.cfg_.thumbThreads);
@@ -182,12 +290,13 @@ int wmain(int argc,wchar_t**argv){
     if(argc<2 || !GetEnvironmentVariableW(L"RAWLENS_TEST_COPIES",nullptr,0))return 1;
     for(auto f:{L"rawlens.ini",L"rawlens_tags.tsv"})
         if(GetFileAttributesW(JoinPath(ExeDir(),f).c_str())==INVALID_FILE_ATTRIBUTES)return 1;
+    if(getenv("RAWLENS_TEST_STICKY"))SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     WNDCLASSW wc{}; wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"RawLensSmoke";
     wc.lpfnWndProc=proc;RegisterClassW(&wc);
     HWND h=CreateWindowExW(0,wc.lpszClassName,L"Test",WS_POPUP,0,0,1300,800,nullptr,nullptr,wc.hInstance,nullptr);
     App app;
-    if(argc>2)return MenuTest::detect(app);
+    if(argc>2&&!getenv("RAWLENS_TEST_DISTANCE"))return MenuTest::detect(app);
     if(!h||!app.Init(h,argv[1]))return 2;
     instance=&app;
     auto pump=[&](int ms){
@@ -207,7 +316,20 @@ int wmain(int argc,wchar_t**argv){
         return MenuTest::ready(app);
     };
     if(!waitImage())return 23;
+    if(getenv("RAWLENS_TEST_STICKY")){int rc=MenuTest::sticky(app);DestroyWindow(h);instance=nullptr;return rc;}
+    if(getenv("RAWLENS_TEST_DISTANCE")){
+        for(int i=0;i<(argc>2?_wtoi(argv[2]):3);i++){
+            if(i)SendMessageW(h,WM_KEYDOWN,VK_RIGHT,0);
+            if(!waitImage())return 85;
+            for(int n=0;n<90&&MenuTest::distance(app).empty();n++)pump(100);
+            MenuTest::report(app);auto val=MenuTest::distance(app);
+            printf("%s\n",NarrowUtf8(val).c_str());
+            if(val.empty())return 87;
+        }
+        DestroyWindow(h);instance=nullptr;return 0;
+    }
     pump(800);
+    if(int err=MenuTest::exif(app))return err;
     if(int err=MenuTest::strip(app))return err;
     if(int err=MenuTest::arrows(app))return err;
     if(!waitImage())return 24;
