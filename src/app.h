@@ -220,6 +220,7 @@ private:
     int navDir_ = 1;
     PrefetchPolicy feedback_;
     int streak_ = 0;
+    int overdue_ = 0;
     ULONGLONG lastStep_ = 0;
     std::vector<std::wstring> slotKey_;
 

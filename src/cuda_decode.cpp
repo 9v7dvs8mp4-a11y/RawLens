@@ -114,6 +114,7 @@ std::wstring CuErrorText(const DriverApi &api, const char *what, CUresult rc) {
 std::mutex g_probeMu;
 bool g_probeDone = false;
 CudaInfo g_info;
+std::atomic<bool> extendedHistory{false};
 DriverApi g_api;
 
 // 解码侧状态（只由解码线程使用，g_decMu 串行化）
@@ -220,7 +221,7 @@ struct Kernels {
     CUfunction homo = nullptr;
     CUfunction border = nullptr;
     CUfunction finish = nullptr;
-    CUfunction display = nullptr;
+    CUfunction display = nullptr, rotated = nullptr;
     CUfunction cfaStats = nullptr;
     CUfunction dhtInit = nullptr;
     CUfunction dhtHvDirs = nullptr;
@@ -338,6 +339,8 @@ bool EnsureEngine(std::wstring &err) {
             return false;
         }
     }
+    if(a.cuModuleGetFunction(&g_k.rotated,g_mod,"k_display_rotated")!=kCudaSuccess)
+        g_k.rotated=nullptr;
     g_engReady = true;
     return true;
 }
@@ -444,7 +447,7 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
                                           CUdeviceptr src) {
     auto &a=g_api;
     const size_t bytes=size_t(w)*h*4;
-    const size_t budget=std::min<size_t>(1536ull<<20,(g_info.vramMB<<20)/5);
+    const size_t budget=CudaShareLimit();
     if(!device || bytes>budget)return {};
     using Resource=void*;
     int (WINAPI *reg)(Resource*,ID3D11Resource*,unsigned)=nullptr;
@@ -503,6 +506,15 @@ std::shared_ptr<ID3D11Texture2D> ShareFrame(ID3D11Device *device, int w,int h,
 
 } // namespace
 
+size_t CudaShareLimit(){
+    const size_t bytes=size_t(g_info.vramMB)<<20;
+    return extendedHistory.load(std::memory_order_relaxed) && g_info.vramMB>=7680
+        ? std::min<size_t>(1920ull<<20,bytes/3)
+        : std::min<size_t>(1536ull<<20,bytes/5);
+}
+void SetCudaHistoryBudget(bool enable){
+    extendedHistory.store(enable,std::memory_order_relaxed);
+}
 void ReleaseCudaFrames(bool idleOnly){
     if(!idleOnly){
         std::lock_guard<std::mutex> guard(upload.mutex);
@@ -1541,7 +1553,11 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         unsigned threads = 256;
         unsigned blocks = (unsigned)std::min<size_t>((totalPix + threads - 1) / threads, 4096);
         if (blocks == 0) blocks = 1;
-        rc = a.cuLaunchKernel(g_k.display, blocks, 1, 1, threads, 1, 1, 0, nullptr,
+        const bool rotated=(flip&4) && g_k.rotated && ow==H && oh==W;
+        if(rotated)
+            rc=a.cuLaunchKernel(g_k.rotated,(ow+31)/32,(oh+31)/32,1,32,8,1,0,nullptr,args,nullptr);
+        if(!rotated || rc!=kCudaSuccess)
+            rc = a.cuLaunchKernel(g_k.display, blocks, 1, 1, threads, 1, 1, 0, nullptr,
                               args, nullptr);
         if (rc != kCudaSuccess) return failLaunch("k_display", rc);
         {

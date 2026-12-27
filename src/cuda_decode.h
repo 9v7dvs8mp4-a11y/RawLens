@@ -14,6 +14,8 @@ struct CudaInfo {
 
 // 探测一次（驱动 + 设备），不做上下文/模块初始化。
 const CudaInfo &GetCudaInfo();
+size_t CudaShareLimit();
+void SetCudaHistoryBudget(bool enable);
 void ReleaseCudaFrames(bool idleOnly=false);
 
 // 对已经 open_file + unpack 的 LibRaw 执行 GPU 解码：

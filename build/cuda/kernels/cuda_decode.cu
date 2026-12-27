@@ -1558,6 +1558,30 @@ extern "C" __global__ void k_scene_hist(const float *r,
     for (int t = threadIdx.x; t < 256; t += blockDim.x) atomicAdd(&ghist[t], sh[t]);
 }
 
+static __device__ __forceinline__ unsigned displayPixel(const float *r,const float *g,
+        const float *b,int si,int ox,int oy,const unsigned short *lut,int tone,
+        const float *yLut,const unsigned short *oetf) {
+        unsigned long long h = ditherHash(ox, oy);
+        int rr, gg, bb;
+        if (tone == 1) {
+            agxMapPixel(r[si],g[si],b[si], h, yLut, oetf, rr,
+                        gg, bb);
+        } else {
+            rr = ((int)lut[clip16(int(r[si]))] + triDither(h, 0)) >> 6;
+            gg = ((int)lut[clip16(int(g[si]))] + triDither(h, 12)) >> 6;
+            bb = ((int)lut[clip16(int(b[si]))] + triDither(h, 24)) >> 6;
+            rr = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+            gg = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+            bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+        }
+        return 0xff000000u | (rr << 16) | (gg << 8) | bb;
+}
+static __device__ __forceinline__ void storeDisplay(unsigned char* out,unsigned char* lum,
+        int oi,unsigned pixel) {
+    reinterpret_cast<unsigned*>(out)[oi]=pixel;
+    if(lum)lum[oi]=(unsigned char)((((pixel>>16)&255)*77+((pixel>>8)&255)*150+(pixel&255)*29)>>8);
+}
+
 extern "C" __global__ void k_display(const float *r,
                                      const float *g,
                                      const float *b, int W, int H,
@@ -1582,22 +1606,36 @@ extern "C" __global__ void k_display(const float *r,
         if (flip & 1) sc = W - 1 - sc;
         if (sr < 0 || sr >= H || sc < 0 || sc >= W) continue;
         int si = sr * W + sc;
-        unsigned long long h = ditherHash(ox, oy);
-        int rr, gg, bb;
-        if (tone == 1) {
-            agxMapPixel(r[si],g[si],b[si], h, yLut, oetf, rr,
-                        gg, bb);
-        } else {
-            rr = ((int)lut[clip16(int(r[si]))] + triDither(h, 0)) >> 6;
-            gg = ((int)lut[clip16(int(g[si]))] + triDither(h, 12)) >> 6;
-            bb = ((int)lut[clip16(int(b[si]))] + triDither(h, 24)) >> 6;
-            rr = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
-            gg = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
-            bb = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+        storeDisplay(out,lum,idx,displayPixel(r,g,b,si,ox,oy,lut,tone,yLut,oetf));
+    }
+}
+
+// A 32x8 block reads 32 contiguous camera samples per warp. The extra
+// column lets the transposed store read one shared-memory bank per lane.
+// Dithering stays in final display coordinates, including mirrored rotations.
+extern "C" __global__ void k_display_rotated(const float *r,
+                                     const float *g,
+                                     const float *b, int W, int H,
+                                     const unsigned short *lut, int tone,
+                                     const float *yLut,
+                                     const unsigned short *oetf, int flip,
+                                     unsigned char *out, int OW, int OH, unsigned char* lum) {
+    __shared__ unsigned tile[32][33];
+    const int x=threadIdx.x,y=threadIdx.y;
+    const int bx=blockIdx.x*32,by=blockIdx.y*32;
+    for(int t=y;t<32;t+=8){
+        int ox=bx+t,oy=by+x;
+        if(ox<OW && oy<OH){
+            int sr=(flip&2)?H-1-ox:ox;
+            int sc=(flip&1)?W-1-oy:oy;
+            int si=sr*W+sc;
+            tile[t][x]=displayPixel(r,g,b,si,ox,oy,lut,tone,yLut,oetf);
         }
-        int oi = oy * OW + ox;
-        reinterpret_cast<unsigned int*>(out)[oi] = 0xff000000u | (rr << 16) | (gg << 8) | bb;
-        if(lum)lum[oi]=(unsigned char)((rr*77+gg*150+bb*29)>>8);
+    }
+    __syncthreads();
+    for(int t=y;t<32;t+=8){
+        int ox=bx+x,oy=by+t;
+        if(ox<OW && oy<OH)storeDisplay(out,lum,oy*OW+ox,tile[x][t]);
     }
 }
 

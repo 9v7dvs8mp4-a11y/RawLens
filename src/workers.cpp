@@ -118,18 +118,11 @@ std::vector<std::wstring> ThumbWorker::SetFocus(int index, int visFirst, int vis
         focus_ = index;
         visFirst_ = visFirst;
         visLast_ = visLast;
-        // 可见条（cls 0）只在窗口附近有效；翻到几百张之外后，旧窗口的
-        // 请求已经没有价值，必须清掉，否则会排在当前窗口之前消耗线程。
-        // 附近预取（cls 1）仍按选中位置裁剪。
+        // Reclassify pending jobs even when the UI has already deduplicated them.
         for (auto it = queue_.begin(); it != queue_.end();) {
-            const ThumbJob &j = it->second;
-            bool drop;
-            if (j.cls == 0) {
-                drop = (j.index < visFirst - 32 || j.index > visLast + 32);
-            } else {
-                long long d = (long long)j.index - index;
-                drop = (d > 128 || d < -128);
-            }
+            auto &j = it->second;
+            j.cls = (j.index >= visFirst - 2 && j.index <= visLast + 4) ? 0 : 1;
+            const bool drop = j.cls != 0 && std::abs(j.index - index) > 32;
             if (drop) {
                 dropped.push_back(it->first);
                 it = queue_.erase(it);

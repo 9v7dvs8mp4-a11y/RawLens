@@ -1,3 +1,4 @@
+#include <unordered_set>
 #include "app.h"
 #include "menu_skin.h"
 #include "cuda_decode.h"
@@ -28,6 +29,7 @@ static_assert(sizeof(fields)/sizeof(fields[0])==35);
 constexpr float kPanelW = 340.0f;
 constexpr float kTopH = 52.0f;
 constexpr float kStripH = 88.0f;
+constexpr float kStripLead=86.f, kStripTail=14.f;
 
 const Theme theme;
 
@@ -257,6 +259,18 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_TIMER: {
+        if(wp==8){
+            KillTimer(hwnd_,8);
+            if(feedback_.history){
+                SetCudaHistoryBudget(false);
+                feedback_.history=false;
+                if(image_ && image_->cuda){
+                    cache_.ReserveShared(CudaShareLimit(),size_t(image_->w)*image_->h*4,{imageKey_});
+                    ReleaseCudaFrames(true);
+                }
+            }
+            return 0;
+        }
         if(wp==7){
             KillTimer(hwnd_,7);
             if(loading_&&!decodeDebounce_&&cfg_.cuda)SchedulePrefetch();
@@ -518,6 +532,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd_, 3);
         KillTimer(hwnd_, 4);
         KillTimer(hwnd_, 7);
+        KillTimer(hwnd_, 8);
         PostQuitMessage(0);
         return 0;
     default:
@@ -631,53 +646,109 @@ void App::ArrangeStrip(bool follow) {
     auto& frames=l.frames;
     frames.clear();
     const int n=int(files_.size());
-    const float full=RW(l.viewport)-16, gap=l.thumbGap;
-    const float budget=std::max(1.f,full-100);
+    const float gap=l.thumbGap;
+    const float cx=(l.viewport.left+l.viewport.right)*.5f;
+    const float cy=(l.strip.top+l.strip.bottom)*.5f;
+    l.strip.left=l.viewport.left+8;
+    l.strip.right=l.viewport.right-8;
+    if(!n){
+        l.thumbFirst=l.thumbCount=0;
+        l.strip.left=cx-93; l.strip.right=cx+93;
+        return;
+    }
+    const float left=l.strip.left+kStripLead, right=l.strip.right-kStripTail;
+    const float budget=std::max(1.f,right-left);
+    const float maxWidth=std::max(1.f,2*(cx-left));
     auto size=[&](int i){
-        auto it=thumbs_.find(files_[i].path);
+        const auto it=thumbs_.find(files_[i].path);
         float aspect=1.5f;
         if(it!=thumbs_.end() && it->second && it->second->w>0 && it->second->h>0)
             aspect=float(it->second->w)/it->second->h;
-        float w=std::min(budget,aspect*l.thumbH);
+        const float w=std::min(maxWidth,aspect*l.thumbH);
         return D2D1::SizeF(w,w/aspect);
     };
-    int first=ClampI(l.thumbFirst,0,std::max(0,n-1));
-    // Work backwards only when the selected frame would fall off the right edge.
-    auto endingAt=[&](int last){
-        float used=size(last).width;
-        while(last>0 && (used+=gap+size(last-1).width)<=budget)--last;
-        return last;
+    auto append=[&](float x,D2D1_SIZE_F sz){
+        frames.push_back(D2D1::RectF(x,cy-sz.height*.5f,x+sz.width,cy+sz.height*.5f));
     };
-    if(follow && current_>=0 && current_<n){
-        if(current_<first)first=current_;
-        else if(current_>first)first=std::max(first,endingAt(current_));
+    // Anchor to the main image axis, not the midpoint of the asymmetric
+    // lane. Only measure neighbours which can reach the visible strip.
+    const bool center=follow && current_>=0 && current_<n;
+    const int anchor=center?current_:ClampI(l.thumbFirst,0,n-1);
+    const auto selected=size(anchor);
+    const float origin=center?std::max(left,cx-selected.width*.5f):left;
+    int first=anchor, end=anchor+1;
+    append(origin,selected);
+    auto fillLeft=[&](){
+        while(first>0 && frames.back().left-gap>left){
+            auto prev=size(first-1);
+            float x=frames.back().left-gap-prev.width;
+            if(!center && x<left-.001f)break;
+            append(x,prev);
+            --first;
+        }
+        std::reverse(frames.begin(),frames.end());
+    };
+    fillLeft();
+    // At the start, pin the first image instead of reserving empty slots.
+    if(first==0 && frames.front().left>left){
+        const float offset=frames.front().left-left;
+        for(auto& r:frames){r.left-=offset;r.right-=offset;}
     }
-    float used=0;
-    int end=first;
-    for(;end<n;++end){
-        float next=used+(end>first?gap:0.f)+size(end).width;
-        if(next>budget+.001f)break;
-        used=next;
+    while(end<n && frames.back().right+gap<right){
+        auto next=size(end);
+        float x=frames.back().right+gap;
+        if(!center && x+next.width>right+.001f)break;
+        append(x,next);
+        ++end;
     }
-    // At the end of the folder take up any free room on the left.
-    if(end==n && n && first>0){
-        while(first>0){
-            float next=used+gap+size(first-1).width;
-            if(next>budget+.001f)break;
-            used=next;--first;
+    // At the end, pin the last image and fill backwards. Keep the same
+    // ordering for drawing, hit tests and requests.
+    if(end==n && frames.back().right<right){
+        const float offset=right-frames.back().right;
+        for(auto& r:frames){r.left+=offset;r.right+=offset;}
+        std::reverse(frames.begin(),frames.end());
+        fillLeft();
+    }
+    // Leave the selection fixed. Fit whole thumbnails on each side using
+    // 6..14 DIP gaps. Only the outermost candidate can cross each limit.
+    const bool compact=first==0 && end==n && frames.back().right-frames.front().left<=budget;
+    if(center && !compact){
+        const int pivot=anchor-first;
+        auto fit=[&](int dir,int count,float bound){
+            if(!count)return false;
+            auto slack=[&](){
+                const auto& edge=frames[pivot+dir*count];
+                return dir<0 ? edge.left-bound : bound-edge.right;
+            };
+            const bool drop=slack() < -4.f*count;
+            if(drop)--count;
+            if(count){
+                const float adjust=std::min(4.f,slack()/count);
+                for(int i=1;i<=count;++i){
+                    auto& box=frames[pivot+i*dir];
+                    box.left+=dir*i*adjust;
+                    box.right+=dir*i*adjust;
+                }
+            }
+            return drop;
+        };
+        if(fit(1,end-anchor-1,right))frames.pop_back();
+        if(fit(-1,pivot,left)){
+            frames.erase(frames.begin());
+            ++first;
         }
     }
-    l.thumbFirst=first;
-    l.thumbCount=end-first;
-    float inset=std::max(0.f,std::floor((full-(n?100+used:186))*.5f));
-    l.strip.left=l.viewport.left+8+inset;
-    l.strip.right=l.viewport.right-8-inset;
-    float x=l.strip.left+86,mid=(l.strip.top+l.strip.bottom)*.5f;
-    for(int i=first;i<end;++i){
-        auto sz=size(i);
-        frames.push_back(D2D1::RectF(x,mid-sz.height*.5f,x+sz.width,mid+sz.height*.5f));
-        x+=sz.width+gap;
+    // Keep the glass compact for small folders and free wheel browsing.
+    if(!center || compact){
+        const float used=frames.back().right-frames.front().left;
+        const float inset=std::max(0.f,(budget-used)*.5f);
+        l.strip.left+=inset;
+        l.strip.right-=inset;
+        const float offset=l.strip.left+kStripLead-frames.front().left;
+        for(auto& r:frames){r.left+=offset;r.right+=offset;}
     }
+    l.thumbFirst=first;
+    l.thumbCount=int(frames.size());
 }
 
 void App::DrawPill(const D2D1_RECT_F &r, const std::wstring &label, const D2D1_COLOR_F &bg,
@@ -1623,7 +1694,7 @@ void App::PaintStrip(int keepCount) {
         ren_.TextCenter(dock,L"全部  0 张     ·     保留  0",Renderer::F11,theme.dim);
         return;
     }
-    float first=dock.left+86;
+    const float first=dock.left+kStripLead;
 
     ren_.Line(first-10,dock.top+18,first-10,dock.bottom-18,ColorF(0xffffff,.2f));
     ren_.Text(D2D1::RectF(layout_.strip.left + 14, layout_.strip.top + 15,
@@ -1982,20 +2053,20 @@ void App::OnThumbDone(ThumbMsg *m) {
     } else if (!m->error.empty()) {
         thumbErrors_[m->path] = m->error;
     }
+    // One neighbouring frame may become visible once its aspect ratio is known.
+    const int first = layout_.thumbFirst, end = first + layout_.thumbCount;
+    bool affectsLayout = false;
+    for (int i = std::max(0, first - 1); i <= end && i < int(files_.size()); ++i)
+        if (files_[i].path == m->path) { affectsLayout = true; break; }
     while (thumbs_.size() > 512) {
+        std::unordered_set<std::wstring> visiblePaths;
+        for (int i = std::max(0, first); i < end && i < int(files_.size()); ++i)
+            visiblePaths.insert(files_[i].path);
         auto worst = thumbs_.end();
         uint64_t best = UINT64_MAX;
         for (auto it = thumbs_.begin(); it != thumbs_.end(); ++it) {
-            bool visible = false;
-            for (int k = 0; k < layout_.thumbCount; ++k) {
-                int idx = layout_.thumbFirst + k;
-                if (idx >= 0 && idx < (int)files_.size() &&
-                    _wcsicmp(files_[idx].path.c_str(), it->first.c_str()) == 0) {
-                    visible = true;
-                    break;
-                }
-            }
-            if (visible) continue;
+            if (visiblePaths.count(it->first)) continue;
+
             uint64_t use = thumbUse_[it->first];
             if (use < best) {
                 best = use;
@@ -2006,6 +2077,7 @@ void App::OnThumbDone(ThumbMsg *m) {
         thumbUse_.erase(worst->first);
         thumbs_.erase(worst);
     }
+    if (!affectsLayout) return;
     int before=layout_.thumbFirst,count=layout_.thumbCount;
     ArrangeStrip(!stripBrowsing_);
     if(before!=layout_.thumbFirst || count!=layout_.thumbCount)RequestVisibleThumbs();
@@ -2016,19 +2088,42 @@ void App::OnThumbDone(ThumbMsg *m) {
 void App::SelectFile(int index, bool force) {
     if (files_.empty()) return;
     index = ClampI(index, 0, (int)files_.size() - 1);
-    if (!force && index == current_) return;
+    if (!force && index == current_) {
+        if(stripBrowsing_){
+            EnsureCurrentThumbVisible();
+            RequestVisibleThumbs();
+            InvalidateRect(hwnd_,nullptr,FALSE);
+        }
+        return;
+    }
     int oldIndex = current_;
     current_ = index;
     const auto nowStep = GetTickCount64();
     const int dir = index > oldIndex ? 1 : -1;
     const bool turn = oldIndex >= 0 && index != oldIndex && dir != navDir_;
+    const auto elapsed = nowStep-lastStep_;
+    // When navigation outruns rendering, reserve capacity for the target, not history.
+    if(loading_ && oldIndex>=0 && elapsed<160){
+        feedback_.lastSkip=nowStep;
+        feedback_.lastTurn=0;
+        if(feedback_.history)feedback_.nextProbe=0;
+    }
+    if(turn && std::abs(index-oldIndex)==1 && cfg_.autoHardware && image_ && image_->cuda &&
+       (!feedback_.lastSkip || nowStep-feedback_.lastSkip>4000)){
+        feedback_.nextProbe=0;
+        feedback_.lastTurn=nowStep;
+        SetTimer(hwnd_,8,4100,nullptr);
+    }
     if (oldIndex >= 0 && index != oldIndex) {
         streak_ = std::abs(index-oldIndex)==1 && nowStep-lastStep_<450 && dir==navDir_
             ? std::min(6,streak_+1) : 0;
         navDir_ = dir;
     }
-    const auto elapsed = nowStep-lastStep_;
     lastStep_ = nowStep;
+    // A sustained backlog is distinct from fast stepping through ready frames.
+    const bool chasing = oldIndex >= 0 && loading_ && !force && elapsed < 100 &&
+        std::abs(index-oldIndex)==1 && cfg_.autoHardware && LowerExt(files_[index].path)==L".cr3";
+    overdue_ = chasing ? std::min(3,overdue_+1) : 0;
     loadError_.clear();
     if(!cfg_.followFocus)fit_=true;
     std::wstring path = files_[index].path;
@@ -2037,6 +2132,7 @@ void App::SelectFile(int index, bool force) {
     std::wstring key = CacheKeyFor(path, opts);
     cache_.Pin(key);
     auto ready = cache_.Get(key);
+    if(ready) overdue_=0;
     if(cfg_.autoHardware)feedback_.step(elapsed,streak_>0,bool(ready));
     if (auto img = ready) {
         ++decodeGen_;
@@ -2062,6 +2158,12 @@ void App::SelectFile(int index, bool force) {
         const bool crx = LowerExt(path)==L".cr3";
         const bool priority = crx && (turn || std::abs(index-oldIndex)>1 ||
                                      !index || index+1==int(files_.size()));
+        if(overdue_ >= 2 && image_ && image_->cuda && opts.interop) {
+            const size_t frame = size_t(image_->w)*image_->h*4;
+            size_t budget = CudaShareLimit();
+            if(frame && budget/frame >= 5)
+                cache_.ReserveShared(budget-2*frame,frame,{imageKey_,key});
+        }
         if(prefetchPending_.count(key)){
             // A worker already owns this exact file and options. Accept its result.
             decodeDebounce_=false; KillTimer(hwnd_,4);
@@ -2181,12 +2283,13 @@ void App::SetImage(const std::shared_ptr<ImageData> &img, const std::wstring &pa
     cache_.Pin(key);
     SetWindowTextW(hwnd_, (FileNameOf(path) + L"  ·  RAW Lens").c_str());
     StopLoadingAnimation();
-    if(!stripBrowsing_)EnsureCurrentThumbVisible();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::ResetPrefetch() {
     feedback_={};
+    KillTimer(hwnd_,8);
+    SetCudaHistoryBudget(false);
     if (!prefetchPending_.empty()) PfLog(L"reset pending=%d", (int)prefetchPending_.size());
     for(auto &worker:prefetchWorkers_)worker.Cancel();
     ++prefetchEpoch_;
@@ -2202,6 +2305,7 @@ void App::TrimPrefetch(const DecodeOptions &opts) {
     // Keep useful work on a reversal, including the frame we just selected.
     // Compare full keys so folder edits and option changes cannot reuse stale indices.
     int ahead=std::max(std::min(maxSlots,8),cfg_.prefetchAhead)+2, behind=std::max(1,cfg_.prefetchBehind);
+    if(overdue_ >= 2) { ahead = std::min(ahead, 2); behind = 0; }
     for(int slot=0;slot<maxSlots;slot++) {
         if(!prefetchBusy_[slot])continue;
         bool keep=false;
@@ -2264,7 +2368,7 @@ void App::SchedulePrefetch() {
 
     if(opts.interop && image_ && (image_->cuda||image_->directCompute)){
         size_t frame=size_t(image_->w)*image_->h*4;
-        size_t budget=image_->cuda?std::min<size_t>(1536ull<<20,(GetCudaInfo().vramMB<<20)/5):ComputeShareLimit();
+        size_t budget=image_->cuda?CudaShareLimit():ComputeShareLimit();
         // Only expand for steady navigation. Budget two extra frames for
         // display and replacement, and leave room for the reverse direction.
         if(frame && !tight && cfg_.autoHardware && streak_>=2 && ahead>=3 &&
@@ -2292,6 +2396,15 @@ void App::SchedulePrefetch() {
                     a3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&v);
                 SafeRelease(a3); SafeRelease(adapter); SafeRelease(dx);
                 feedback_.memory(mem.ullAvailPhys,v.Budget,v.CurrentUsage,frame);
+                // Allow a deeper reverse history only after an actual turn, with DXGI headroom.
+                const size_t free = v.Budget>v.CurrentUsage ? v.Budget-v.CurrentUsage : 0;
+                bool deep = image_->cuda && feedback_.lastTurn && now-feedback_.lastTurn<4000 &&
+                    (!feedback_.lastSkip || now-feedback_.lastSkip>4000) &&
+                    !feedback_.pressure && !tight && GetCudaInfo().vramMB>=7680 &&
+                    free >= (feedback_.history ? 1024ull : 2048ull)*1024*1024;
+                SetCudaHistoryBudget(deep);
+                feedback_.history=deep;
+                if(image_->cuda)budget=CudaShareLimit();
             }
             if(feedback_.pressure)behind=0;
             int capacity=std::max(1,int(budget/frame)-behind-2);
@@ -2314,10 +2427,28 @@ void App::SchedulePrefetch() {
     // Do not put new speculative decodes in front of a foreground miss.
     // OnDecodeDone fills the window as soon as the requested frame arrives.
     if(foreground)return;
+    if (loading_ && overdue_ >= 2) { behind = 0; ahead = std::min(ahead, 2); }
     // 优先按当前翻页方向铺开，再补反方向与近邻。
     int dir = navDir_ >= 0 ? 1 : -1;
     for (int d = 1; d <= ahead; ++d) {
         if (tryIndex(current_ + d * dir) && freeSlot() < 0) return;
+    }
+    // A much larger next burst needs more unpack time. Use already decoded metadata,
+    // never open files on the UI thread or increase the number of worker slots.
+    if (cfg_.autoHardware && image_ && image_->cuda && !feedback_.pressure && !tight &&
+        (!feedback_.lastSkip || GetTickCount64()-feedback_.lastSkip>1000) && streak_>=3 && maxSlots>=6 && ahead>=2 && GetCudaInfo().vramMB>=6000) {
+        const uint64_t pixels=uint64_t(image_->w)*image_->h;
+        for(int d=1;d<=std::min(8,maxSlots);++d){
+            const int i=current_+d*dir;
+            if(i<0 || i>=int(files_.size()))break;
+            const auto it=thumbs_.find(files_[i].path);
+            if(it==thumbs_.end() || !it->second)continue;
+            const auto next=it->second->rawPixels;
+            if(next>pixels*2 && LowerExt(files_[i].path)==L".cr3"){
+                if(d>ahead && next*4<=CudaShareLimit()/6)tryIndex(i);
+                break;
+            }
+        }
     }
     for (int d = 1; d <= behind; ++d) {
         if (tryIndex(current_ - d * dir) && freeSlot() < 0) return;
@@ -2327,9 +2458,10 @@ void App::SchedulePrefetch() {
 void App::RequestVisibleThumbs() {
     if (files_.empty()) return;
     if (layout_.thumbCount <= 0) return;
+    const int anchor = stripBrowsing_ ? layout_.thumbFirst + layout_.thumbCount / 2 : current_;
     if (current_ >= 0) {
         for (const std::wstring &dropped : thumbWorker_.SetFocus(
-                 current_, layout_.thumbFirst,
+                 anchor, layout_.thumbFirst,
                  layout_.thumbFirst + layout_.thumbCount - 1))
             thumbPending_.erase(dropped);
     }
@@ -2348,11 +2480,11 @@ void App::RequestVisibleThumbs() {
         thumbUse_[p] = ++useCounter_;
         if (!thumbs_.count(p) && !thumbErrors_.count(p) && thumbPending_.insert(p).second)
             thumbWorker_.Request(p, current_, 0);
-        // 选中位置前后各 32 张作为附近预取。翻页时先保证当前窗口出图，
+        // 浏览中心前后各 32 张作为附近预取。翻页时先保证当前窗口出图，
         // 这一圈随后补齐，所以往后翻几百张也不会出现“条带空着等解码”。
         const int radius = 32;
-        int lo = std::max(0, current_ - radius);
-        int hi = std::min((int)files_.size() - 1, current_ + radius);
+        int lo = std::max(0, anchor - radius);
+        int hi = std::min((int)files_.size() - 1, anchor + radius);
         for (int i = lo; i <= hi; ++i) {
             const std::wstring &q = files_[i].path;
             if (thumbs_.count(q) || thumbErrors_.count(q)) continue;
@@ -2364,6 +2496,7 @@ void App::RequestVisibleThumbs() {
 void App::EnsureCurrentThumbVisible() {
     stripBrowsing_=false;
     ArrangeStrip(true);
+    hotThumb_=ThumbAt(mouse_.x,mouse_.y);
 }
 
 void App::FitView() {

@@ -89,6 +89,7 @@ struct ImageData {
 };
 
 struct ThumbData {
+    uint64_t rawPixels = 0; // Metadata only, independent of JPEG preview size.
     int w = 0;
     int h = 0;
     std::vector<uint32_t> bgra;

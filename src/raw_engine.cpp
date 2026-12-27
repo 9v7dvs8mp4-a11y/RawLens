@@ -259,13 +259,14 @@ static void ExtractExif(LibRaw &raw, const std::wstring &path, ExifInfo &e,const
 }
 
 static bool WicDecodeMemory(const uint8_t *data, size_t len, std::vector<uint32_t> &out,
-                            int &w, int &h, std::wstring &err) {
+                            int &w, int &h, std::wstring &err, int divisor = 1, int expectedW = 0, int expectedH = 0) {
     if (!data || len == 0) return false;
     IWICImagingFactory *factory = nullptr;
     IWICStream *stream = nullptr;
     IWICBitmapDecoder *decoder = nullptr;
     IWICBitmapFrameDecode *frame = nullptr;
     IWICFormatConverter *conv = nullptr;
+    IWICBitmapScaler *scaler = nullptr;
     UINT ww = 0, hh = 0;
     bool ok = false;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -281,7 +282,13 @@ static bool WicDecodeMemory(const uint8_t *data, size_t len, std::vector<uint32_
     if (FAILED(hr)) { err = L"缩略图帧读取失败"; goto done; }
     hr = factory->CreateFormatConverter(&conv);
     if (FAILED(hr)) { err = L"WIC 转换器失败"; goto done; }
-    hr = conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+    if (divisor > 1) {
+        if (FAILED(frame->GetSize(&ww, &hh)) || ww != UINT(expectedW) || hh != UINT(expectedH) ||
+            FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(frame, (ww + divisor - 1) / divisor,
+                (hh + divisor - 1) / divisor, WICBitmapInterpolationModeFant))) goto done;
+    }
+    hr = conv->Initialize(scaler ? static_cast<IWICBitmapSource*>(scaler) : frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
                           WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) { err = L"缩略图像素格式转换失败"; goto done; }
     conv->GetSize(&ww, &hh);
@@ -296,6 +303,7 @@ static bool WicDecodeMemory(const uint8_t *data, size_t len, std::vector<uint32_
 
 done:
     SafeRelease(conv);
+    SafeRelease(scaler);
     SafeRelease(frame);
     SafeRelease(decoder);
     SafeRelease(stream);
@@ -1975,9 +1983,45 @@ std::shared_ptr<ThumbData> DecodeRawThumb(const std::wstring &path, std::wstring
             err = L"无法打开 RAW";
             return nullptr;
         }
+        thumb->rawPixels = uint64_t(raw->imgdata.sizes.width)*raw->imgdata.sizes.height;
         flip = raw->imgdata.sizes.flip;
-        r = raw->unpack_thumb();
-        if (r == LIBRAW_SUCCESS) {
+        // Restrict the alternate preview to tested CR3 containers. Never scale a main-image fallback.
+        if (LowerExt(path) == L".cr3" && maxW > 0 && maxH > 0) {
+            const auto &list = raw->imgdata.thumbs_list;
+            const auto &sz = raw->imgdata.sizes;
+            int pick = -1, area = INT_MAX;
+            for (int i = 0; i < list.thumbcount; ++i) {
+                const auto &t = list.thumblist[i];
+                int w = t.twidth, h = t.theight;
+                if (t.tformat != LIBRAW_INTERNAL_THUMBNAIL_JPEG || !t.tlength ||
+                    w < 2 * maxW || h < 2 * maxH || w > 4096 || h > 4096 ||
+                    !sz.height || !sz.width || std::abs(double(w)*sz.height - double(h)*sz.width)
+                        > 0.01 * h * sz.width) continue;
+                if (w*h < area) { pick = i; area = w*h; }
+            }
+            if (pick >= 0) {
+                const auto meta = list.thumblist[pick];
+                int div = 2;
+                while (div < 8 && meta.twidth >= div*3*maxW && meta.theight >= div*3*maxH)
+                    div *= 2;
+                if (raw->unpack_thumb_ex(pick) == LIBRAW_SUCCESS) {
+                    const auto &t = raw->imgdata.thumbnail;
+                    if (t.tformat == LIBRAW_THUMBNAIL_JPEG)
+                        got = WicDecodeMemory(reinterpret_cast<const uint8_t*>(t.thumb), t.tlength,
+                                              rawPixels, tw, th, err, div, meta.twidth, meta.theight);
+                }
+                if (!got) {
+                    // unpack_thumb_ex changes the active thumbnail and may recycle the decoder.
+                    err.clear();
+                    raw = std::make_unique<LibRaw>();
+                    if (raw->open_file(path.c_str()) != LIBRAW_SUCCESS) {
+                        err = L"无法打开 RAW";
+                        return nullptr;
+                    }
+                }
+            }
+        }
+        if (!got && raw->unpack_thumb() == LIBRAW_SUCCESS) {
             int tf = (int)raw->imgdata.thumbnail.tformat;
             if (tf == LIBRAW_THUMBNAIL_JPEG) {
                 int m = 0;

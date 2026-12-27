@@ -7,8 +7,8 @@
 struct PrefetchPolicy {
     double unpack=0, gpu=0, interval=0, hits=0;
     unsigned frames=0, steps=0;
-    uint64_t nextProbe=0;
-    bool pressure=false;
+    uint64_t nextProbe=0, lastTurn=0, lastSkip=0;
+    bool pressure=false, history=false;
     static double average(double old,double value,bool first){
         return first ? value : old + (value-old)*0.2;
     }
