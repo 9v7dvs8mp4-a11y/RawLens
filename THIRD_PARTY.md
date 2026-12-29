@@ -6,6 +6,7 @@ RawLens 自有代码采用 [GPL-3.0-only](LICENSE)。下列项目保留各自版
 
 - [LibRaw 0.22.3](https://www.libraw.org/) 提供 RAW 容器解析、元数据、解包及图像处理基础。感谢 LibRaw LLC 和所有贡献者。这里按 [LGPL 2.1](third_party/LibRaw-0.22.3/LICENSE.LGPL) 使用，保留上游 [CDDL 1.0](third_party/LibRaw-0.22.3/LICENSE.CDDL) 选项与 [版权说明](third_party/LibRaw-0.22.3/COPYRIGHT)。感谢 Dave Coffin 的 [dcraw](https://www.dechifro.org/dcraw/)、Jacek Gozdz 的 DCB 和 FBDD、Roland Karlsson 的 X3F 代码以及 Adobe DNG SDK 贡献的代码。各文件中的许可声明随源码保留。
 - 2.2.1 将 [zidage/LibRaw 的解码器](https://github.com/zidage/LibRaw/tree/57a6d51f8358af4c6bc7ec693a8d1ddeead9af4d/src/decoders) 移植至内附的 LibRaw 0.22.3。感谢 Dmitri Sotnikov、Yurun Zi、Jiang Yaogeng 与 LibRaw LLC。涉及 nikon_he、nikon_he_decoder.cpp、sony_arw6.cpp 和相关识别、机型参数与构建修改。沿用上述 LibRaw 许可与各文件原有声明。RawLens 对尼康数据范围及失败返回做了额外检查。
+- 2.4.10 修改内附 LibRaw 的 xtrans_demosaic.cpp，调整 CPU 同质性统计和邻域求和，保留原有插值规则。
 - 2.4.9 修改内附 LibRaw 的 crx.cpp、fuji_compressed.cpp 和 sony_arw6.cpp，涉及子带提交、取消处理、熵解码和逆小波重建。保留原文件许可及版权声明。
 - 2.4.8 修改内附 LibRaw 的 crx.cpp、sony_arw6.cpp 和 internal/rawlens_job.h，增加前台子带并行、任务标记及 ARW6 逐行小波重建。原文件保留各自版权和许可。
 - 2.4.7 修改内附 LibRaw 的 rawlens_nef.h、nikon_he_coefficient_decode.cpp、crx.cpp、decoders_libraw_dcrdefs.cpp、generic.cpp 和 fuji_compressed.cpp，涉及 NEF、CR3、ARW 及 RAF 的解包与校验。保留原有许可。

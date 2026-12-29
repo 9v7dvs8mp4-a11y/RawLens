@@ -1,16 +1,18 @@
 <p align="center"><img src="docs/RawLens.png" alt="RawLens 图标" width="112"></p>
-<h1 align="center">RawLens 2.4.9</h1>
+<h1 align="center">RawLens 2.4.10</h1>
 
 <p align="center">为高速连拍选片设计的 Windows RAW 浏览器</p>
 <p align="center"><a href="src/">应用源码</a> · <a href="docs/BUILD.md">编译与复测</a> · <a href="docs/bench/">实测记录</a> · <a href="THIRD_PARTY.md">开源致谢</a> · <a href="LICENSE">GPL-3.0-only</a></p>
 
 拍完一组飞鸟，先看姿态，再放大到 100% 检查眼睛和羽毛的焦点，最后留下最清晰的那一张。RawLens 把这几个动作放在同一个窗口里。你查看当前照片时，程序可以在后台解码相邻照片。
 
-## 从 2.4.3 升级到 2.4.9
+## 从 2.4.3 升级到 2.4.10
 
-本次合并发布 2.4.4 至 2.4.9 的改进。保留 2.4.3 的胶片条居中跟随，重点缩短 RAW 解包等待，改善尼康 Z8 兼容性，并为 DirectCompute 增加更多显影选项。
+**2.4.10 重点加快富士 X-Trans 的默认 CPU 显影。** 在 X-E4 的无损压缩、有损压缩、非压缩 RAF 各一张上，六线程全尺寸显影平均总耗时从 2.4.9 的 2.73 秒降到 1.51 秒，减少 **44.84%**。无需打开实验性 GPU 模式。
 
-[下载 Windows x64 单文件 EXE](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.4.9/RawLens-2.4.9.exe) · [下载独立源码 ZIP](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.4.9/RawLens-2.4.9-source.zip) · [查看全部代码变更](https://github.com/9v7dvs8mp4-a11y/RawLens/compare/v2.4.3...v2.4.9)
+从 2.4.3 升级可同时获得尼康 Z8 压缩 NEF 兼容性修复、佳能和索尼解包加速、富士 RAF 优化，以及 DirectCompute 的 DHT 和 RCD 去马赛克选项。保留胶片条居中跟随。
+
+[下载 Windows x64 单文件 EXE](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.4.10/RawLens-2.4.10.exe) · [下载独立源码 ZIP](https://github.com/9v7dvs8mp4-a11y/RawLens/releases/download/v2.4.10/RawLens-2.4.10-source.zip) · [查看全部代码变更](https://github.com/9v7dvs8mp4-a11y/RawLens/compare/v2.4.3...v2.4.10)
 
 ### 不同相机和显卡有哪些变化？
 
@@ -22,24 +24,36 @@
 
 ### 同机测试节选
 
-Windows x64，Ryzen 9 8945HX，RTX 5070 Laptop。各行给出对应的测试版本。未对全部样片做 2.4.3 与 2.4.9 的直接计时，阶段降幅不能相加，也不能直接换算成翻页帧率。
+Windows x64，Ryzen 9 8945HX，RTX 5070 Laptop。各行给出对应的测试版本。未对全部样片做 2.4.3 与 2.4.10 的直接计时，阶段降幅不能相加，也不能直接换算成翻页帧率。
 
 | 测试项目 | 版本和原始记录 | 旧值 → 新值 |
 |---|---|---:|
-| Z8 DirectCompute 边缘导向总耗时，首张后 16 张中位数 | [2.4.3 → 2.4.4](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.4) | 252.5 → 231.4 ms |
-| Z8 HE / HE★ 11 张，6 线程解包中位耗时 | [2.4.4 → 2.4.5](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.5) | 减少 23.1% |
-| Z8 无损 NEF 6 张，6 线程解包中位耗时 | [2.4.5 → 2.4.6](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.6) | 156.35 → 50.17 ms |
-| Z8 无损 NEF，6 线程进程峰值工作集中位数 | [2.4.6 → 2.4.7](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.7) | 237.47 → 156.88 MiB |
-| 佳能 C-RAW 7 张观鸟照片，平均解包 | [2.4.7 → 2.4.8](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.8) | 67.39 → 50.22 ms |
-| 佳能 C-RAW 可选 GPU 重建＋CUDA，平均显影总耗时 | [2.4.8 → 2.4.9](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.9) | 123.35 → 113.81 ms |
+| Z8 DirectCompute 边缘导向总耗时，首张后 16 张中位数 | [2.4.3 → 2.4.4](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.4) | 252.5 → 231.4 ms |
+| Z8 HE / HE★ 11 张，6 线程解包中位耗时 | [2.4.4 → 2.4.5](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.5) | 减少 23.1% |
+| Z8 无损 NEF 6 张，6 线程解包中位耗时 | [2.4.5 → 2.4.6](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.6) | 156.35 → 50.17 ms |
+| Z8 无损 NEF，6 线程进程峰值工作集中位数 | [2.4.6 → 2.4.7](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.7) | 237.47 → 156.88 MiB |
+| 佳能 C-RAW 7 张观鸟照片，平均解包 | [2.4.7 → 2.4.8](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.8) | 67.39 → 50.22 ms |
+| 佳能 C-RAW 可选 GPU 重建＋CUDA，平均显影总耗时 | [2.4.8 → 2.4.9](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.9) | 123.35 → 113.81 ms |
 | 富士压缩 RAF 26 张，平均解包 | 2.4.8 → 2.4.9 | 152.53 → 112.68 ms |
 | 索尼 ARW6 4 张，平均解包 | 2.4.8 → 2.4.9 | 167.37 → 131.70 ms |
 
-### 验证范围与建议
+### 2.4.10 新增实测 · 富士 X-E4
 
-[2.4.9 回归报告](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.9/docs/bench/2.4.9)覆盖 75 张原片。对照 2.4.8，300 次解包逐字节一致，168 次同路径显影校验值一致。并发复测中 210 次正常解包、42 次指定取消均通过。
+CPU 按行复用各方向的阈值计算，将 5×5 邻域统计拆成纵向和横向两次整数求和。保留原有插值规则、色彩处理和默认设置。下表为 2.4.9 与 2.4.10 各四轮交叉测试的均值，包含解包、显影和显示转换，不含窗口绘制。
 
-建议沿用佳能默认 CPU 重建和富士默认 LibRaw 路径。DirectCompute 下，7 张佳能 C-RAW 中有 2 张切换 CPU / GPU 重建后画面有差异，两个版本都能复现。DirectCompute 已在 NVIDIA 上测试，AMD、Intel 实机表现仍待验证。
+| X-E4 RAF | 2.4.9 | 2.4.10 | 耗时减少 |
+|---|---:|---:|---:|
+| 无损压缩 | 2756 ms | 1543 ms | 44.03% |
+| 有损压缩 | 2748 ms | 1542 ms | 43.87% |
+| 非压缩 | 2693 ms | 1436 ms | 46.67% |
+
+[2.4.10 测试记录与样片来源](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.10)中，三张 X-E4 均为 ISO 160。默认 CPU 路径的 6246 × 4170 全图输出逐字节一致。CUDA 和 DirectCompute 的共享纹理及内存输出共 12 组同路径校验一致。另抽测 X-T2 至 X-T6 各一张，显影校验值均与 2.4.9 一致。未覆盖 X-E4 高感场景。
+
+### 早期回归测试与已知限制
+
+[2.4.9 回归报告](https://github.com/9v7dvs8mp4-a11y/RawLens/tree/v2.4.10/docs/bench/2.4.9)覆盖 75 张原片。对照 2.4.8，300 次解包逐字节一致，168 次同路径显影校验值一致。并发复测中 210 次正常解包、42 次指定取消均通过。
+
+建议沿用佳能默认 CPU 重建和富士默认 LibRaw 路径。DirectCompute 下，7 张佳能 C-RAW 中有 2 张切换 CPU / GPU 重建后画面有差异，2.4.8 和 2.4.9 都能复现。DirectCompute 已在 NVIDIA 上测试，AMD、Intel 实机表现仍待验证。
 
 ## 2.4.9 · 富士 RAF、索尼 ARW6 和佳能 C-RAW
 

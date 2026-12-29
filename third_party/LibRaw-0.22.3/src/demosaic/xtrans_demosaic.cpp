@@ -374,21 +374,29 @@ void LibRaw::xtrans_interpolate(int passes)
 
             /* Build homogeneity maps from the derivatives:			*/
             memset(homo, 0, ndir * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE);
-            for (int row = 4; row < mrow - 4; row++)
-                for (int col = 4; col < mcol - 4; col++)
-                {
-                    int d;
-                    float tr;
-                    for (tr = FLT_MAX, d = 0; d < ndir; d++)
-                        if (tr > drv[d][row][col])
-                            tr = drv[d][row][col];
-                    tr *= 8;
-                    for (int dd = 0; dd < ndir; dd++)
-                        for (int v = -1; v <= 1; v++)
-                            for (int h = -1; h <= 1; h++)
-                                if (drv[dd][row + v][col + h] <= tr)
-                                    homo[dd][row][col]++;
-                }
+            // Keep the original minimum order and threshold. Process consecutive
+            // columns per direction so independent comparisons can use SIMD.
+            for (int row = 4; row < mrow - 4; ++row)
+            {
+                float rowLimit[LIBRAW_AHD_TILE];
+                for (int x = 4; x < mcol - 4; ++x)
+                    rowLimit[x] = FLT_MAX;
+                for (int d = 0; d < ndir; ++d)
+                    for (int x = 4; x < mcol - 4; ++x)
+                        if (rowLimit[x] > drv[d][row][x])
+                            rowLimit[x] = drv[d][row][x];
+                for (int x = 4; x < mcol - 4; ++x)
+                    rowLimit[x] *= 8;
+                for (int d = 0; d < ndir; ++d)
+                    for (int x = 4; x < mcol - 4; ++x)
+                    {
+                        int count = 0;
+                        for (int v = -1; v <= 1; ++v)
+                            for (int h = -1; h <= 1; ++h)
+                                count += drv[d][row + v][x + h] <= rowLimit[x];
+                        homo[d][row][x] = (char)count;
+                    }
+            }
 
             /* Average the most homogeneous pixels for the final result:	*/
             if (height - top < LIBRAW_AHD_TILE + 4)
@@ -396,14 +404,30 @@ void LibRaw::xtrans_interpolate(int passes)
             if (width - left < LIBRAW_AHD_TILE + 4)
                 mcol = width - left + 2;
             for (int row = MIN(top, 8); row < mrow - 8; row++)
-                for (int col = MIN(left, 8); col < mcol - 8; col++)
+            {
+                // Separable 5x5 integer sum. Vertical totals are at most 45,
+                // and the full sum fits in an unsigned byte (25 * 9 = 225).
+                unsigned char scores[8][LIBRAW_AHD_TILE];
+                const int first = MIN(left, 8), end = mcol - 8;
+                for (int d = 0; d < ndir; ++d)
                 {
-                    int v;
+                    unsigned char vertical[LIBRAW_AHD_TILE];
+                    for (int x = first - 2; x < end + 2; ++x)
+                    {
+                        int sum = 0;
+                        for (int v = -2; v <= 2; ++v)
+                            sum += homo[d][row + v][x];
+                        vertical[x] = (unsigned char)sum;
+                    }
+                    for (int x = first; x < end; ++x)
+                        scores[d][x] = (unsigned char)(vertical[x - 2] + vertical[x - 1] +
+                            vertical[x] + vertical[x + 1] + vertical[x + 2]);
+                }
+                for (int col = first; col < end; ++col)
+                {
                     int hm[8];
-                    for (int d = 0; d < ndir; d++)
-                        for (v = -2, hm[d] = 0; v <= 2; v++)
-                            for (int h = -2; h <= 2; h++)
-                                hm[d] += homo[d][row + v][col + h];
+                    for (int d = 0; d < ndir; ++d)
+                        hm[d] = scores[d][col];
                     for (int d = 0; d < ndir - 4; d++)
                         if (hm[d] < hm[d + 4])
                             hm[d] = 0;
@@ -426,6 +450,7 @@ void LibRaw::xtrans_interpolate(int passes)
                         }
                     FORC3 destimage[(row + top) * width + col + left][c] = avg[c] / avg[3];
                 }
+            }
         }
     }
   
