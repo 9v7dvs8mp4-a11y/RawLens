@@ -7,6 +7,7 @@
 using Microsoft::WRL::ComPtr;
 using RLTransform=bool(*)(const int16_t*,int,int,int,int,int,void*,const uint32_t*,unsigned);
 extern "C" void rlSetTransform(RLTransform);
+extern "C" void rlSetBandUpload(void*(*)(int,int),void(*)(void*,const int16_t*,int,int,int,int));
 namespace {
 thread_local bool used=false,resident=false,noMask=false;
 thread_local UINT left=0,right=0;
@@ -45,11 +46,36 @@ struct Pool{
         w=x;h=y;return true;
     }
 };
+std::mutex queue;
+Pool pool;
+struct UploadSession {
+    std::unique_lock<std::mutex> lease;
+    ComPtr<ID3D11DeviceContext> context;
+};
+thread_local UploadSession session;
+void* beginBands(int w,int h){
+    auto device=ComputeDevice();
+    if(!device || !resident)return nullptr;
+    std::unique_lock<std::mutex> guard(queue,std::try_to_lock);
+    if(!guard || !pool.init(device.get(),w,h))return nullptr;
+    device->GetImmediateContext(&session.context);
+    if(!session.context)return nullptr;
+    session.lease=std::move(guard);
+    return &session;
+}
+// The level layout is checked by LibRaw. Each rectangle is disjoint.
+// Serialize only the immediate-context operation, never the entropy loop.
+void uploadBand(void *ctx,const int16_t *src,int stride,int offset,int w,int h){
+    auto &stage=*static_cast<UploadSession*>(ctx);
+    UINT x=offset%stride,y=offset/stride;
+    D3D11_BOX rect={x,y,0,x+UINT(w),y+UINT(h),1};
+    GraphicsLock lock(GraphicsGate());
+    stage.context->UpdateSubresource(pool.coeff.tex.Get(),0,&rect,src,2*stride,0);
+}
 bool transform(const int16_t*data,int w,int h,int levels,int bits,int layout,void*out,const uint32_t*q,unsigned count){
     auto device=ComputeDevice();if(!device)return false;
-    static std::mutex queue;
-    static Pool pool;
-    std::unique_lock<std::mutex> guard(queue);
+    const bool staged=session.lease.owns_lock();
+    std::unique_lock<std::mutex> guard=staged?std::move(session.lease):std::unique_lock<std::mutex>(queue);
     auto d=device.get();
     if(!pool.init(d,w,h))return false;
     Surface packed,read;
@@ -64,7 +90,7 @@ bool transform(const int16_t*data,int w,int h,int levels,int bits,int layout,voi
     ComPtr<ID3D11DeviceContext> c;d->GetImmediateContext(&c);
     {
         GraphicsLock lock(GraphicsGate());
-        c->UpdateSubresource(pool.coeff.tex.Get(),0,nullptr,data,2*w,0);
+        if(!staged)c->UpdateSubresource(pool.coeff.tex.Get(),0,nullptr,data,2*w,0);
         c->CSSetShaderResources(1,1,pool.coeff.srv.GetAddressOf());
         c->CSSetShaderResources(2,1,view.GetAddressOf());
         int level=0;
@@ -134,6 +160,13 @@ void EnableCrx(bool on,LibRaw* direct){
         left=s.left_margin;right=s.raw_width-s.width-left;
     }
     used=false;
+    rlSetBandUpload(on&&direct?beginBands:nullptr,on&&direct?uploadBand:nullptr);
     rlSetTransform(on&&ComputeDevice()?transform:nullptr);
 }
-void EndCrx(){rlSetTransform(nullptr);}
+void EndCrx(){
+    rlSetTransform(nullptr);
+    rlSetBandUpload(nullptr,nullptr);
+    // Also release on cancellation, overflow or fallback before transform().
+    session.context.Reset();
+    if(session.lease.owns_lock())session.lease.unlock();
+}

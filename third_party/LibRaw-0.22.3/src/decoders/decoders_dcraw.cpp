@@ -18,6 +18,9 @@
  */
 
 #include "../../internal/rawlens_job.h"
+#if defined(_OPENMP)
+#include "../../internal/rawlens_nef.h"
+#endif
 #include "../../internal/dcraw_defs.h"
 #include "../../internal/libraw_cameraids.h"
 
@@ -917,6 +920,25 @@ void LibRaw::nikon_load_raw()
     // Resolve the common prefix and residual in one lookup. Keep the
     // generic decoder below for other layouts and byte-stuffed streams.
     if (tree == 5 && !split && !zero_after_ff && huff[0] <= 13) {
+#if defined(_OPENMP)
+      if(tiff_bps==14 && omp_get_max_threads()>1 && data_size>=1048576 && data_size<=(96u<<20)
+         && raw_width>=4 && height>0 && height<=raw_height && raw_pitch==2u*raw_width){
+        checkCancel();
+        bool decoded=false;
+        try {
+          const size_t bytes=size_t(data_size);
+          std::unique_ptr<uchar[]> src(new uchar[bytes+4]);
+          if(size_t(ifp->read(src.get(),1,bytes))==bytes){
+            memset(src.get()+bytes,0,4);
+            decoded=rawlens_nef::unpack(src.get(),bytes,huff,curve,vpred,max,
+                                        raw_width,height,&RAW(0,0));
+          }
+        }catch(const std::bad_alloc&){}
+        if(rawlens_job::current().stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+        if(decoded){free(huff);return;}
+        fseek(ifp,data_offset,SEEK_SET);
+      }
+#endif
       struct Entry { short delta; unsigned char consumed; };
       std::vector<Entry> table(8192);
       for (unsigned k=0; k<8192; ++k) {

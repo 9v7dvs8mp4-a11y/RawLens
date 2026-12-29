@@ -660,7 +660,10 @@ bool CudaDecodeRaw(LibRaw &raw, const DecodeOptions &opt,
         return false;
     }
     const unsigned rows = C.cblack[4], cols = C.cblack[5];
-    if ((xt && (rows>1 || cols>1)) || rows > 2 || cols > 2 || (!rows != !cols)) {
+    // Some RAF files store a scalar pedestal as 36 identical values.
+    const bool flatX = xt && rows==6 && cols==6 && C.cblack[6]<=65535 &&
+        std::all_of(C.cblack+6,C.cblack+42,[&](unsigned v){return v==C.cblack[6];});
+    if (!flatX && ((xt && (rows>1 || cols>1)) || rows > 2 || cols > 2 || (!rows != !cols))) {
         err = L"该机型使用二维黑电平模式";
         return false;
     }

@@ -1,0 +1,13 @@
+index,name,model,iso,unpack,bytes,sha256,archive
+0,DSCF1162.RAF,X-T5,ISO200,unpacked_load_raw(),86195200,28c1eb57ac51f46a3de4ee52c6642f8f37a38cfa7e868ec9dbec48fa84e11599,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+1,DSCF1180.RAF,X-T5,ISO200,unpacked_load_raw(),86644224,37f581fd9ab4032814c3010119177f86c4c3a077318850a34707f97f8a2f4caa,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+2,DSCF1189-kopia.RAF,X-T5,ISO160,unpacked_load_raw(),85511168,448647445755c090549b714033c4821e66985da8ee803adbce6f9cbffdccc01c,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+3,DSCF1192.RAF,X-T5,ISO320,unpacked_load_raw(),86600192,d755239f3416001f4bfb64206d638ab90e290f9aa72fccda71b891ad3b895d28,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+4,DSCF1234.RAF,X-T5,ISO160,unpacked_load_raw(),85853184,48e3e4fb584e562c29d539366e83ccd251004a9799c51d5dfaf903be059bd56c,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+5,DSCF1239-kopia.RAF,X-T5,ISO160,unpacked_load_raw(),85612032,e25c224c18b73f46bdf8759acdc819d54c640ffacee750531c6f492c2e421e21,https://files.fotopolis.pl/Viltrox_75_mm_f_1-2_XF_Pro_RAW.zip
+6,DSCF0181.RAF,X-T6,ISO2000,fuji_compressed_load_raw(),42724016,fbb0800b94ce90254f01bb83720748546a4a2afed26cf5adc112761aa37e22b6,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip
+7,DSCF0187.RAF,X-T6,ISO6400,fuji_compressed_load_raw(),42621408,d42f194c624c0e5bf03befea0ad56af4cfaf13d42028aca57d535a97f1f47a62,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip
+8,DSCF0243.RAF,X-T6,ISO6400,fuji_compressed_load_raw(),46597520,3ef618a02a4369cf00e648acd56553737e1039b4b662f93826b88c5cdcfd0d9b,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip
+9,DSCF0398.RAF,X-T6,ISO125,fuji_compressed_load_raw(),37944048,cc560fc9d71da6d62560d93fdba3f7f60c87ecf1a9813b9d0d427d17998c2b60,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip
+10,DSCF0475.RAF,X-T6,ISO125,fuji_compressed_load_raw(),43682656,72829086a6a3f26abe7de3655ea3c291dbaaa98a0dc806cf3dcc9b41f2089d6d,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip
+11,DSCF0641.RAF,X-T6,ISO1600,fuji_compressed_load_raw(),44533072,6f2bddf0a6948d0abd81c4fd86678dc94d9bb4d278e68e46edfa55fdc56731bd,https://files.fotopolis.pl/Fujifilm-X-T6-RAW.zip

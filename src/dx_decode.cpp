@@ -13,9 +13,30 @@ struct Adapter {
     DXGI_ADAPTER_DESC1 info{};
     int score=0;
 };
-struct Programs {
-    ComPtr<ID3D11ComputeShader> maximum,green,develop,display,finish;
+struct BayerPrograms {
+    ComPtr<ID3D11ComputeShader> display,direction,bayerGreen,diagonal,bayerDevelop;
+    bool valid()const{return display&&direction&&bayerGreen&&diagonal&&bayerDevelop;}
+};
+struct Programs : BayerPrograms {
+    BayerPrograms match;
+    ComPtr<ID3D11ComputeShader> down,horiz,vert,isoDisplay,isoDirection;
+    ComPtr<ID3D11ComputeShader> maximum,green,develop,finish;
     bool init(ID3D11Device* dev){
+        dev->CreateComputeShader(dxDirectionIsoMatch,sizeof dxDirectionIsoMatch,nullptr,&isoDirection);
+        dev->CreateComputeShader(dxChromaDown,sizeof dxChromaDown,nullptr,&down);
+        dev->CreateComputeShader(dxChromaH,sizeof dxChromaH,nullptr,&horiz);
+        dev->CreateComputeShader(dxChromaV,sizeof dxChromaV,nullptr,&vert);
+        dev->CreateComputeShader(dxDisplayIso,sizeof dxDisplayIso,nullptr,&isoDisplay);
+        // Optional programs must not disqualify an otherwise usable adapter.
+        dev->CreateComputeShader(dxDirectionMatch,sizeof dxDirectionMatch,nullptr,&match.direction);
+        dev->CreateComputeShader(dxBayerGreenMatch,sizeof dxBayerGreenMatch,nullptr,&match.bayerGreen);
+        dev->CreateComputeShader(dxDiagonalMatch,sizeof dxDiagonalMatch,nullptr,&match.diagonal);
+        dev->CreateComputeShader(dxBayerDevelopMatch,sizeof dxBayerDevelopMatch,nullptr,&match.bayerDevelop);
+        dev->CreateComputeShader(dxDisplayMatch,sizeof dxDisplayMatch,nullptr,&match.display);
+        dev->CreateComputeShader(dxDirection,sizeof dxDirection,nullptr,&direction);
+        dev->CreateComputeShader(dxBayerGreen,sizeof dxBayerGreen,nullptr,&bayerGreen);
+        dev->CreateComputeShader(dxDiagonal,sizeof dxDiagonal,nullptr,&diagonal);
+        dev->CreateComputeShader(dxBayerDevelop,sizeof dxBayerDevelop,nullptr,&bayerDevelop);
         return SUCCEEDED(dev->CreateComputeShader(dxMaximum,sizeof dxMaximum,nullptr,&maximum))
             && SUCCEEDED(dev->CreateComputeShader(dxGreen,sizeof dxGreen,nullptr,&green))
             && SUCCEEDED(dev->CreateComputeShader(dxDevelop,sizeof dxDevelop,nullptr,&develop))
@@ -28,6 +49,7 @@ struct Processor {
     Programs shaders;
     std::wstring name;
     size_t limit=0;
+    size_t dedicated=0;
     bool force=false,off=false;
     Processor(){
         const char* mode=std::getenv("RAWLENS_GPU");
@@ -64,6 +86,7 @@ struct Processor {
             device.reset(d.Detach(),[](auto *p){p->Release();});
             shaders=std::move(candidate);
             name=a.info.Description;
+            dedicated=a.info.DedicatedVideoMemory;
             // Leave room for scanout and transient sensor/linear surfaces.
             size_t available=std::max(a.info.DedicatedVideoMemory,a.info.SharedSystemMemory/4);
             if(a.info.DedicatedVideoMemory>=1024ull<<20)available=a.info.DedicatedVideoMemory;
@@ -103,7 +126,10 @@ bool prepare(LibRaw& raw,const DecodeOptions&opt,Params&p){
         if(f!=0x16161616u&&f!=0x61616161u&&f!=0x49494949u&&f!=0x94949494u)return false;
     }
     UINT nr=c.cblack[4],nc=c.cblack[5];
-    if((nr==0)!=(nc==0)||nr>(p.xt?1:2)||nc>(p.xt?1:2))return false;
+    // Only accept a 6x6 pedestal when every phase has the same offset.
+    const bool flatX=p.xt && nr==6 && nc==6 && c.cblack[6]<=65535 &&
+        std::all_of(c.cblack+6,c.cblack+42,[&](unsigned v){return v==c.cblack[6];});
+    if(!flatX && ((nr==0)!=(nc==0)||nr>(p.xt?1:2)||nc>(p.xt?1:2)))return false;
     int counts[4]{};
     UINT common=65535;
     int side=p.xt?6:2;
@@ -199,22 +225,22 @@ struct Frame {
         return SUCCEEDED(d->CreateBuffer(&desc,nullptr,&readHist));
     }
     bool run(ID3D11ComputeShader* shader,UINT w,UINT h,bool clear,Resource* dest,
-             Resource* sensor,Resource* input,Resource* curve=nullptr,Resource* enc=nullptr,Resource* map=nullptr){
+             Resource* sensor,Resource* input,Resource* curve=nullptr,Resource* enc=nullptr,Resource* map=nullptr,Resource* chroma=nullptr){
         if(cancelled())return false;
         GraphicsLock lock(GraphicsGate());
         auto view=[](Resource* r){return r?r->srv.Get():nullptr;};
-        ID3D11ShaderResourceView* inputs[]={view(sensor),view(input),view(curve),view(enc),view(map)};
+        ID3D11ShaderResourceView* inputs[]={view(sensor),view(input),view(curve),view(enc),view(map),view(chroma)};
         ID3D11UnorderedAccessView* outputs[]={dest?dest->uav.Get():nullptr,hist.uav.Get()};
         if(clear){UINT zeros[4]{};dc->ClearUnorderedAccessViewUint(hist.uav.Get(),zeros);}
         dc->CSSetShader(shader,nullptr,0);
         dc->CSSetConstantBuffers(0,1,constants.GetAddressOf());
-        dc->CSSetShaderResources(0,5,inputs);
+        dc->CSSetShaderResources(0,6,inputs);
         dc->CSSetUnorderedAccessViews(0,2,outputs,nullptr);
         dc->Dispatch((w+15)/16,(h+15)/16,1);
-        ID3D11ShaderResourceView* empty[5]{};
+        ID3D11ShaderResourceView* empty[6]{};
         ID3D11UnorderedAccessView* none[2]{};
         ID3D11Buffer* cb=nullptr;
-        dc->CSSetShaderResources(0,5,empty);
+        dc->CSSetShaderResources(0,6,empty);
         dc->CSSetUnorderedAccessViews(0,2,none,nullptr);
         dc->CSSetConstantBuffers(0,1,&cb);
         dc->CSSetShader(nullptr,nullptr,0);
@@ -230,7 +256,17 @@ struct Frame {
                 if(hr!=DXGI_ERROR_WAS_STILL_DRAWING)return hr;
             }
             if(Clock::now()>=deadline||cancelled())return E_ABORT;
-            Sleep(1);
+            // Sleep(1) can wait an entire desktop clock tick. Avoid busy
+            // polling while keeping the UI gate available for rendering.
+            struct Timer {
+                HANDLE h=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_MODIFY_STATE|SYNCHRONIZE);
+                ~Timer(){if(h)CloseHandle(h);}
+            };
+            static thread_local Timer timer;
+            LARGE_INTEGER due{};due.QuadPart=-5000;
+            if(timer.h && SetWaitableTimer(timer.h,&due,0,nullptr,nullptr,FALSE))
+                WaitForSingleObject(timer.h,10);
+            else Sleep(1);
         }
     }
     bool download(UINT* bins){
@@ -300,7 +336,7 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
     if(f.cancelled()||FAILED(gpu.device->GetDeviceRemovedReason()))return false;
     p.nh=correction.hues;p.ns=correction.sats;
     if(CrxSensor()){p.crop[0]=raw.imgdata.sizes.left_margin;p.crop[1]=raw.imgdata.sizes.top_margin;}
-    if(!f.init(p))return false;
+    p.crop[2]=opt.quality; // reserved.x in Frame
     auto &s=raw.imgdata.sizes;
     auto ptr=raw.imgdata.rawdata.raw_image+size_t(s.top_margin)*(s.raw_pitch/2)+s.left_margin;
     Resource rawtex,green,linear,map,curve,encoding,display,result;
@@ -309,15 +345,99 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
         rawtex.texture=CrxSensor();
         if(FAILED(f.d->CreateShaderResourceView(rawtex.texture.Get(),nullptr,&rawtex.srv)))return false;
     }else if(!f.texture(rawtex,p.w,p.h,DXGI_FORMAT_R16_UINT,ptr,s.raw_pitch))return false;
-    if(
-       !f.texture(green,p.w,p.h,DXGI_FORMAT_R16G16_FLOAT)||
-       !f.run(cs.maximum.Get(),p.w,p.h,true,nullptr,&rawtex,nullptr)||
-       !f.run(cs.green.Get(),p.w,p.h,false,&green,&rawtex,nullptr))return false;
-    rawtex.reset();
+    Resource scratch;
+    // Only one resolution can occupy the dispatch queue cache. On
+    // integrated or smaller adapters use strips instead of two full planes.
+    struct Pool {
+        UINT w=0,h=0,rows=0;
+        Resource first,second,rgb,encoded;
+        UINT encodedWidth=0;
+    };
+    static Pool pool;
+    const bool large=size_t(p.w)*p.h*40<=gpu.dedicated/4;
+    const UINT step=large?p.h:512u;
+    const UINT rows=std::min(p.h,step+32);
+    // Retain X-Trans and the original display fallback. Older
+    // drivers can reject an individual shader without losing the device.
+    bool bayer=!p.xt && opt.quality!=14;
+    const float iso=raw.imgdata.other.iso_speed;
+    const UINT hw=(p.w+1)/2,hh=(p.h+1)/2;
+    bool high=bayer && iso>=800 && cs.down && cs.horiz && cs.vert && cs.isoDisplay && cs.match.valid();
+    Resource cc0,cc1;
+    if(high && rows<hh){
+        // Low-memory strips cannot cover half the image. Fall back to
+        // the original display path if either temporary surface fails.
+        high=f.texture(cc0,hw,hh,DXGI_FORMAT_R16G16B16A16_UNORM) &&
+             f.texture(cc1,hw,hh,DXGI_FORMAT_R16G16B16A16_UNORM);
+        if(!high){cc0.reset();cc1.reset();}
+    }
+    p.rows[0][3]=high?(iso>3200?6.f:4.f):0.f;
+    const BayerPrograms& selected=bayer && (p.floorG==0||high) && cs.match.valid()
+        ?cs.match:static_cast<const BayerPrograms&>(cs);
+    bayer=bayer && selected.valid();
+    if(!bayer||pool.w!=p.w||pool.h!=p.h||pool.rows!=rows)pool=Pool{};
+    if(bayer){
+        pool.w=p.w;pool.h=p.h;pool.rows=rows;
+        green=pool.first;scratch=pool.second;linear=pool.rgb;
+    }
+    const auto fp=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    bool full=bayer && (green.texture || f.texture(green,p.w,rows,fp))
+        && (scratch.texture || f.texture(scratch,p.w,rows,fp));
+    if(!full){
+        high=false;cc0.reset();cc1.reset();
+        p.crop[2]=0;
+        pool=Pool{};green.reset();scratch.reset();
+        if(opt.quality==13&&!p.xt)return false;
+        if(!f.texture(green,p.w,p.h,DXGI_FORMAT_R16G16_FLOAT))return false;
+    }
+    if(high && cs.isoDirection && !CrxSensor()){
+        // Same green-pair sampling grid and valid range as CudaDecodeRaw.
+        unsigned bins[1024]={},samples=0;
+        for(UINT y=1;y<p.h-2;y+=11){
+            if(!(p.phases[(y&1)*2]&1))continue;
+            auto row=ptr+size_t(y)*(s.raw_pitch/2);
+            for(UINT x=2;x<p.w-3;x+=8){
+                ++bins[std::min(1023,std::abs(int(row[x+2])-int(row[x])))];
+                ++samples;
+            }
+        }
+        if(samples>4096){
+            unsigned sum=0,q=0;
+            while(q<1023 && (sum+=bins[q])<samples/4)++q;
+            float sigma=(float(q)/.4506f)*(65535.f*p.wb[1]/p.white);
+            if(sigma>=8 && sigma<=700){
+                p.rows[1][3]=sigma;
+                p.floorG=std::min(1050.f/65535,std::max(p.floorG,3.5f*sigma/65535));
+            }
+        }
+    }
+    if(!f.init(p))return false;
     if(p.nh&&!f.table(map,correction.table.data(),UINT(correction.table.size()),DXGI_FORMAT_R32_FLOAT,4))return false;
-    if(!f.texture(linear,p.w,p.h,DXGI_FORMAT_R16G16B16A16_FLOAT)||
-       !f.run(cs.develop.Get(),p.w,p.h,true,&linear,nullptr,&green,nullptr,nullptr,&map))return false;
-    green.reset();
+    if(!linear.texture&&!f.texture(linear,p.w,p.h,DXGI_FORMAT_R16G16B16A16_FLOAT)){
+        pool=Pool{};return false;
+    }
+    if(!f.run(cs.maximum.Get(),p.w,p.h,true,nullptr,&rawtex,nullptr))return false;
+    if(full){
+        pool.first=green;pool.second=scratch;
+        if(large)pool.rgb=linear;
+        // hist[1023] holds the global sensor peak until Finish. Accumulate
+        // only output pixels in bins 0..255, never the duplicated halo.
+        for(UINT y=0;y<p.h;y+=step){
+            if(y){
+                p.crop[3]=y;
+                GraphicsLock lock(GraphicsGate());
+                f.dc->UpdateSubresource(f.constants.Get(),0,nullptr,&p,0,0);
+            }
+            UINT count=std::min(rows,p.h-(y?y-16:0));
+            if(!f.run(p.rows[1][3]>0?cs.isoDirection.Get():selected.direction.Get(),p.w,count,false,&green,&rawtex,nullptr)||
+               !f.run(selected.bayerGreen.Get(),p.w,count,false,&scratch,nullptr,&green)||
+               !f.run(selected.diagonal.Get(),p.w,count,false,&green,nullptr,&scratch)||
+               !f.run(selected.bayerDevelop.Get(),p.w,std::min(step,p.h-y),false,&linear,nullptr,&green,nullptr,nullptr,&map))return false;
+        }
+    }else if(!f.run(cs.green.Get(),p.w,p.h,false,&green,&rawtex,nullptr)||
+             !f.run(cs.develop.Get(),p.w,p.h,true,&linear,nullptr,&green,nullptr,nullptr,&map))return false;
+    if(high && rows>=hh){cc0=green;cc1=scratch;}
+    rawtex.reset();green.reset();scratch.reset();
     auto image=std::make_shared<ImageData>();
     auto &img=*image;
     img.w=(p.flip&4)?p.h:p.w;img.h=(p.flip&4)?p.w:p.h;
@@ -337,8 +457,19 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
         std::vector<uint16_t> lut;BuildDisplayLut(lut);
         if(!f.table(encoding,lut.data(),65536,DXGI_FORMAT_R16_UINT,2))return false;
     }
-    if(!f.texture(display,img.w,img.h,DXGI_FORMAT_R8G8B8A8_UNORM)||
-       !f.run(cs.display.Get(),img.w,img.h,false,&display,nullptr,&linear,&curve,&encoding))return false;
+    if(high && (!f.run(cs.down.Get(),hw,hh,false,&cc0,nullptr,&linear)||
+                !f.run(cs.horiz.Get(),hw,hh,false,&cc1,nullptr,&cc0)||
+                !f.run(cs.vert.Get(),hw,hh,false,&cc0,nullptr,&cc1)))return false;
+    // Display is private to the serialized compute queue. Result remains
+    // individually owned by the UI. A quarter turn swaps texture dimensions.
+    const bool cacheDisplay=full && size_t(p.w)*p.h*44<=gpu.dedicated/4;
+    if(cacheDisplay){
+        if(pool.encodedWidth!=UINT(img.w))pool.encoded.reset();
+        display=pool.encoded;
+    }
+    if((!display.texture&&!f.texture(display,img.w,img.h,DXGI_FORMAT_R8G8B8A8_UNORM))||
+       !f.run(high?cs.isoDisplay.Get():full?selected.display.Get():cs.display.Get(),img.w,img.h,false,&display,nullptr,&linear,&curve,&encoding,nullptr,high?&cc0:nullptr))return false;
+    if(cacheDisplay){pool.encoded=display;pool.encodedWidth=img.w;}
     linear.reset();
     if(!f.texture(result,img.w,img.h,DXGI_FORMAT_R8G8B8A8_UNORM)||
        !f.run(cs.finish.Get(),img.w,img.h,true,&result,nullptr,&display)||!f.download(bins))return false;
@@ -351,7 +482,7 @@ bool ComputeDecodeRaw(LibRaw&raw,const DecodeOptions&opt,const std::atomic<int>*
     memcpy(img.histR,bins,1024);memcpy(img.histG,bins+256,1024);
     memcpy(img.histB,bins+512,1024);memcpy(img.histL,bins+768,1024);
     if(!f.output(result,img,opt.interop==gpu.device)||f.cancelled())return false;
-    img.directCompute=true;img.quality=p.xt?90:91;
+    img.directCompute=true;img.quality=p.xt?90:full?opt.quality:91;
     processMs=std::chrono::duration<double,std::milli>(t1-t0).count();
     displayMs=std::chrono::duration<double,std::milli>(Clock::now()-t1).count();
     out=std::move(image);

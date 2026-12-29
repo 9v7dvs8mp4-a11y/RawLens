@@ -58,7 +58,7 @@ void Config::Load(const std::wstring &p) {
     demosaicQuality = ReadInt(L"decode", L"demosaicQuality", demosaicQuality, p);
     if (demosaicQuality != 0 && demosaicQuality != 2 && demosaicQuality != 3 &&
         demosaicQuality != 4 && demosaicQuality != 11 && demosaicQuality != 12 &&
-        demosaicQuality != 13)
+        demosaicQuality != 13 && demosaicQuality != 14)
         demosaicQuality = 11;
     demosaic = ReadInt(L"decode", L"demosaic", demosaic ? 1 : 0, p) != 0;
     noiseReduction = ReadInt(L"decode", L"noiseReduction", noiseReduction ? 1 : 0, p) != 0;

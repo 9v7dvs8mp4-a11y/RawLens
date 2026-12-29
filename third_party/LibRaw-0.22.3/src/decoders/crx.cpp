@@ -19,6 +19,11 @@ it under the terms of the one of two licenses as you choose:
 
 #include "../../internal/rawlens_job.h"
 #include <mutex>
+#include <algorithm>
+#include <thread>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
 #define RL_X64_CRX
@@ -103,8 +108,28 @@ struct CrxWaveletTransform
   int16_t width;
 };
 
+// Single producer, single consumer. Publish a row only after dequantization.
+// The consumer copies it to the stable lifting buffer before releasing it.
+struct CrxQueue {
+  static constexpr int capacity=32;
+  std::vector<uint8_t> data;
+  std::atomic<int> ready{0}, read{0};
+  std::atomic<bool> stop{false};
+  int take(uint8_t *dst,int bytes,int height){
+    int y=read.load(std::memory_order_relaxed);
+    if(y>=height)return -1;
+    while(ready.load(std::memory_order_acquire)<=y){
+      if(stop.load())return -1;
+      std::this_thread::yield();
+    }
+    memcpy(dst,data.data()+size_t(y%capacity)*bytes,bytes);
+    read.store(y+1,std::memory_order_release);
+    return 0;
+  }
+};
 struct CrxSubband
 {
+  CrxQueue *ahead;
   CrxBandParam *bandParam;
   INT64 mdatOffset;
   uint8_t *bandBuf;
@@ -163,6 +188,7 @@ struct CrxTile
 struct CrxImage
 {
   rawlens_job::Ticket ticket;
+  bool allowAhead;
   uint8_t nPlanes;
   uint16_t planeWidth;
   uint16_t planeHeight;
@@ -362,7 +388,46 @@ static libraw_inline int crxDecodeLineBody(CrxBandParam *param)
   {
     if (param->lineBuf1[0] != param->lineBuf0[1] || param->lineBuf1[0] != param->lineBuf0[2])
     {
-      crxDecodeSymbolL1(param, 1, 1);
+      // Consume a run with ordinary median prediction using a local
+      // bit window. Restore the exact reader position before every escape.
+      auto &s=param->bitStream;
+      auto top=param->lineBuf0;
+      auto dst=param->lineBuf1;
+      unsigned k=param->kParam, pos=s.curPos;
+      int left=s.bitsLeft;
+      uint64_t bits=s.bitData;
+      int n=0;
+      while(n+1<length && (dst[n]!=top[n+1] || dst[n]!=top[n+2]) && k<=15){
+        if(left<24){
+          if(pos+8>s.curBufSize)break;
+          uint64_t word;
+          memcpy(&word,s.mdatBuf+pos,8);
+#if !LibRawBigEndian
+          word=__builtin_bswap64(word);
+#endif
+          unsigned bytes=(64-left)>>3;
+          bits|=word>>left;
+          left+=bytes*8;
+          pos+=bytes;
+        }
+        unsigned z=__builtin_clzll(bits|1ULL), used=z+1+k;
+        if(z>=41 || used>unsigned(left))break;
+        unsigned code=(z<<k)|(unsigned(bits>>(64-used))&((1u<<k)-1));
+        bits<<=used;
+        left-=used;
+        int a=dst[n], b=top[n+1], edge=a+(b-top[n]);
+        int lo=a<b?a:b, hi=a>b?a:b;
+        dst[n+1]=(edge<lo?lo:(edge>hi?hi:edge))+(-int(code&1)^int(code>>1));
+        unsigned estimate=(code+unsigned(_abs((top[n+2]-b)*2)))>>1;
+        k=crxPredictKParameter(k,estimate,15);
+        ++n;
+      }
+      s.bitData=left?bits&(~uint64_t(0)<<(64-left)):0;
+      s.bitsLeft=left;s.curPos=pos;
+      param->kParam=k;
+      param->lineBuf0+=n;param->lineBuf1+=n;
+      if(n)length-=n-1;
+      else crxDecodeSymbolL1(param,1,1);
     }
     else
     {
@@ -1118,6 +1183,7 @@ static int rlQuant8(int32_t *dst, const int32_t *src, const uint32_t *q,
 
 int crxDecodeLineWithIQuantization(CrxSubband *band, CrxQStep *qStep)
 {
+  if(band->ahead)return band->ahead->take(band->bandBuf,band->bandSize,band->height);
   if (!band->dataSize)
   {
     memset(band->bandBuf, 0, band->bandSize);
@@ -1900,6 +1966,7 @@ int crxSetupSubbandData(CrxImage *img, CrxPlaneComp *planeComp, const CrxTile *t
 
   for (int32_t subbandNum = 0; subbandNum < toSubbands; subbandNum++)
   {
+    subbands[subbandNum].ahead=nullptr;
     subbands[subbandNum].bandBuf = subbandBuf;
     subbandBuf += subbands[subbandNum].bandSize;
     subbands[subbandNum].mdatOffset = subbandMdatOffset + subbands[subbandNum].dataOffset;
@@ -1991,6 +2058,51 @@ int LibRaw::crxDecodePlane(void *p, uint32_t planeNumber)
 
       if (img->levels)
       {
+        // At the finest scale HL and LH use independent Rice predictors.
+        // The high-pass vertical band can be one row shorter than HL.
+        auto pair=planeComp->subBands+3*(img->levels-1)+1;
+        struct Pending {
+          CrxSubband *target=nullptr;
+          CrxQueue queues[2];
+          std::thread worker;
+          ~Pending(){
+            for(auto &q:queues)q.stop.store(true);
+            if(worker.joinable())worker.join();
+            if(target)target[0].ahead=target[1].ahead=nullptr;
+          }
+        } pending;
+        if(img->allowAhead && pair[0].height>=pair[1].height && pair[0].height-pair[1].height<=1 &&
+           pair[0].width>=1024 && pair[0].width==pair[1].width && pair[1].height>0 &&
+           pair[0].dataSize>0 && pair[1].dataSize>0){
+          try{
+            for(int i=0;i<2;i++)pending.queues[i].data.resize(size_t(pair[i].bandSize)*CrxQueue::capacity);
+            auto a=pair[0], b=pair[1];
+            pending.worker=std::thread([a,b,&pending,img,tile]()mutable{
+              CrxSubband bands[2]={a,b};
+              try{
+                for(int y=0;y<a.height;++y){
+                  for(int i=0;i<2;++i){
+                    auto &q=pending.queues[i];
+                    auto &band=bands[i];
+                    if(y>=band.height)continue;
+                    while(y>=q.read.load(std::memory_order_acquire)+CrxQueue::capacity){
+                      if(q.stop.load())return;
+                      std::this_thread::yield();
+                    }
+                    if(q.stop.load()||img->ticket.stale())throw 1;
+                    band.bandBuf=q.data.data()+size_t(y%CrxQueue::capacity)*band.bandSize;
+                    if(crxDecodeLineWithIQuantization(&band,tile->qStep?tile->qStep+2:nullptr))throw 1;
+                    q.ready.store(y+1,std::memory_order_release);
+                  }
+                }
+                return;
+              }catch(...){for(auto &q:pending.queues)q.stop.store(true);}
+            });
+            pending.target=pair;
+            for(int i=0;i<2;i++)pair[i].ahead=&pending.queues[i];
+          }catch(const std::bad_alloc&){} // Keep the serial band reader.
+          catch(const std::system_error&){} // Worker unavailable.
+        }
         if (crxIdwt53FilterInitialize(planeComp, img->levels, tile->qStep))
           return -1;
         for (int i = 0; i < tile->height; ++i)
@@ -2711,6 +2823,13 @@ int crxFreeImageData(CrxImage *img)
 void LibRaw::crxLoadDecodeLoop(void *img, int nPlanes)
 {
 #ifdef LIBRAW_USE_OPENMP
+  // Never queue behind a competing photo or oversubscribe background prefetch.
+  static std::mutex aheadBudget;
+  std::unique_lock<std::mutex> permit(aheadBudget,std::defer_lock);
+  auto &im=*static_cast<CrxImage *>(img);
+  im.allowAhead=!im.ticket.background && im.levels==3 && im.tileRows==1 &&
+      im.tileCols==1 && nPlanes==4 && omp_get_max_threads()==4 &&
+      omp_get_num_procs()>=16 && permit.try_lock();
   int results[4] ={0,0,0,0}; // nPlanes is always <= 4
 #pragma omp parallel for
   for (int32_t plane = 0; plane < nPlanes; ++plane)
@@ -2720,6 +2839,9 @@ void LibRaw::crxLoadDecodeLoop(void *img, int nPlanes)
     results[plane] = 1;
    }
 
+  // A cancelled producer can wake a waiting consumer with a short row.
+  // crxLoadRaw releases all plane buffers and reports cancellation below.
+  if(im.ticket.stale())return;
   for (int32_t plane = 0; plane < nPlanes; ++plane)
     if (results[plane])
       derror();
@@ -2746,6 +2868,13 @@ using RLTransform=bool(*)(const int16_t*,int,int,int,int,int,void*,const uint32_
 static thread_local RLTransform rlTransform=nullptr;
 extern "C" void rlSetTransform(RLTransform fn){rlTransform=fn;}
 
+// The caller owns a single upload session. OpenMP workers receive its
+// explicit context; they must not consult the caller's thread-local state.
+using RLBegin=void*(*)(int,int);
+using RLSend=void(*)(void*,const int16_t*,int,int,int,int);
+static thread_local RLBegin rlBegin=nullptr;
+static thread_local RLSend rlSend=nullptr;
+extern "C" void rlSetBandUpload(RLBegin begin,RLSend send){rlBegin=begin;rlSend=send;}
 static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
   int w=im.planeWidth,h=im.planeHeight,n=im.subbandCount;
   CrxTile& tile=*im.tiles;
@@ -2825,12 +2954,25 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
   }
   // Each band owns an independent Golomb state. Never split an entropy stream.
   int failed=0;
+  RLSend send=rlSend;
+  void *ctx=nullptr;
+  int order[40];
+  for(int i=0;i<4*n;++i)order[i]=4*n-4-4*(i/4)+i%4;
 #ifdef LIBRAW_USE_OPENMP
-#pragma omp parallel for num_threads(8) schedule(dynamic,1) reduction(|:failed)
+  if(!im.ticket.background && im.levels==3 && rlBegin && send && omp_get_num_procs()>=24)
+    ctx=rlBegin(w,h);
+  if(ctx){
+    // Start the largest streams first to keep the last workers occupied.
+    std::sort(order,order+4*n,[&](int a,int b){
+      return tile.comps[a%4].subBands[a/4].dataSize>tile.comps[b%4].subBands[b/4].dataSize;
+    });
+  }
+  const int lanes=ctx?12:8;
+#pragma omp parallel for num_threads(lanes) schedule(dynamic,1) reduction(|:failed)
 #endif
   for(int i=0;i<4*n;i++){
     try{
-      int p=i%4,b=n-1-i/4;
+      int p=order[i]%4,b=order[i]/4;
       auto& band=tile.comps[p].subBands[b];
       auto q=tile.qStep?tile.qStep+(b?((b-1)/3):0):nullptr;
       auto out=sharedData+p*w*h+offsets[p*n+b];
@@ -2854,6 +2996,8 @@ static bool rlDecodeBands(CrxImage& im,int layout,void* dst){
         }
         if(overflow>65535u){failed=1;break;}
       }
+      if(ctx && !failed && !im.ticket.stale())
+        send(ctx,out,w,int(out-sharedData),band.width,band.height);
     }catch(...){failed=1;}
   }
   return !failed && !im.ticket.stale() && rlTransform(coeff.data(),w,h,im.levels,im.nBits,layout,dst,quant.data(),unsigned(quant.size()));
@@ -2874,6 +3018,7 @@ void LibRaw::crxLoadRaw()
 
   std::mutex streamMutex;
   img.ticket = rawlens_job::current();
+  img.allowAhead=false;
   if(img.ticket.stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
   img.streamMutex = &streamMutex;
   img.input = libraw_internal_data.internal_data.input;

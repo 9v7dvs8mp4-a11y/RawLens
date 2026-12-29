@@ -12,6 +12,11 @@
 
  */
 
+#ifdef _OPENMP
+#include <omp.h>
+#include <atomic>
+#include "../../internal/rawlens_job.h"
+#endif
 #include "../../internal/dcraw_defs.h"
 
 
@@ -74,6 +79,79 @@ void LibRaw::packed_tiled_dng_load_raw()
 
 void LibRaw::sony_ljpeg_load_raw()
 {
+#ifdef _OPENMP
+  // Independently coded Sony JPEG tiles. Use the TIFF byte-count table
+  // rather than subtracting offsets (tile order need not be physical order).
+  const INT64 table = ftell(ifp);
+  if (tile_width==512 && tile_length==512 && !(raw_width%512) && !(raw_height%512)
+      && raw_width && raw_height && omp_get_max_threads()>1 && !dng_version)
+  {
+    auto parallelTiles = [&]() -> bool {
+      const int across=raw_width/512, count=across*(raw_height/512);
+      const INT64 length=ifp->size();
+      if (count<2 || count>2048 || table<0 || table+4LL*count!=INT64(data_size)
+          || table+8LL*count>length) return false;
+      std::vector<unsigned> offsets(count), lengths(count);
+      for(auto &v:offsets)v=get4();
+      for(int i=0;i<count;++i){
+        lengths[i]=get4();
+        if(lengths[i]<16 || lengths[i]>(1u<<20) ||
+           offsets[i]<table+8LL*count || INT64(offsets[i])+lengths[i]>length)return false;
+      }
+      const auto ticket=rawlens_job::current();
+      const int lanes=std::min(8,omp_get_max_threads());
+      const int batch=lanes*2;
+      std::vector<std::vector<uchar>> bytes(batch);
+      std::atomic<bool> failed{false};
+      for(int first=0;first<count;first+=batch){
+        checkCancel();
+        const int stop=std::min(first+batch,count);
+        for(int i=first;i<stop;++i){
+          auto &b=bytes[i-first];
+          b.resize(lengths[i]);
+          if(ifp->seek(offsets[i],SEEK_SET) || ifp->read(b.data(),1,b.size())!=int(b.size()))
+            return false;
+        }
+#pragma omp parallel for num_threads(lanes) schedule(dynamic,1)
+        for(int i=first;i<stop;++i){
+          try{
+            auto &b=bytes[i-first];
+            LibRaw_buffer_datastream input(b.data(),b.size());
+            LibRaw worker;
+            worker.ifp=&input;
+            jhead header{};
+            try {
+              if(!worker.ljpeg_start(&header,0) || header.clrs!=4 || header.sraw ||
+                 header.high!=256 || header.wide!=256 || !header.row || input.eof())
+                failed=true;
+              else {
+                const int x=i%across*512, y=i/across*512;
+                for(int j=0;j<256;++j){
+                  if(ticket.stale()){failed=true;break;}
+                  const ushort *src=worker.ljpeg_row(j,&header);
+                  auto a=&RAW(y+j*2,x), btm=&RAW(y+j*2+1,x);
+                  for(int k=0;k<256;++k,src+=4){
+                    a[k*2]=src[0];a[k*2+1]=src[1];
+                    btm[k*2]=src[2];btm[k*2+1]=src[3];
+                  }
+                }
+                if(worker.error_count())failed=true;
+              }
+            }catch(...){failed=true;}
+            worker.ljpeg_end(&header);
+            worker.ifp=nullptr;
+          }catch(...){failed=true;}
+        }
+        if(ticket.stale())throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+        if(failed)return false;
+      }
+      return true;
+    };
+    try { if(parallelTiles()){fseek(ifp,table+4LL*(raw_width/512)*(raw_height/512),SEEK_SET);return;} }
+    catch(const std::bad_alloc&){}
+    fseek(ifp,table,SEEK_SET);
+  }
+#endif
   unsigned trow = 0, tcol = 0, jrow, jcol, row, col;
   INT64 save;
   struct jhead jh;

@@ -30,7 +30,9 @@ it under the terms of the one of two licenses as you choose:
 // Buffer model:
 //   tile_coeff_buf[tile * 32 * bufStripeInts .. (tile+1) * 32 * bufStripeInts]
 //     = tile output (32 stripes of reconstructed coefficients)
-//   overflow_carry[2 * bufStripeInts] = cross-tile carry
+//   overflow_carry[2 * bufStripeInts] = sequential cross-tile carry
+//   RawLens parallel mode passes nullptr. The previous tile owns the first
+//   three bands of the following tile's first two stripes in tile_coeff_buf.
 //
 
 

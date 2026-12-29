@@ -71,8 +71,10 @@ static inline int32_t sony_arw6_floor_shift(int64_t x, int bits)
 {
   if (bits <= 0)
     return int32_t(x);
+  // Arithmetic right shift is the floor division required by lifting.
+  if ((-3 >> 1) == -2) return int32_t(x >> bits);
   const int64_t d = int64_t(1) << bits;
-  return int32_t(x >= 0 ? x >> bits : -(((-x) + d - 1) >> bits));
+  return int32_t(x / d - (x % d < 0));
 }
 
 static inline int32_t sony_arw6_sign16(int32_t x)
@@ -1025,131 +1027,57 @@ static SonyArw6Plane sony_arw6_integrate_type1(const SonyArw6Plane &coeffs,
   return out;
 }
 
-static SonyArw6Plane sony_arw6_head_rows(const SonyArw6Plane &src, int rows)
+// Stream vertical lifting directly into the horizontal pass at each level.
+// Never round a prediction before both of its input samples are available.
+static SonyArw6Plane sony_arw6_lift_rows(
+    const SonyArw6Plane &ll, const SonyArw6Plane &hl,
+    const SonyArw6Plane &lh, const SonyArw6Plane &hh, bool high_first)
 {
-  sony_arw6_require(rows >= 0 && rows <= src.rows);
-  SonyArw6Plane out(rows, src.cols);
-  if (rows)
-    memcpy(&out.data[0], &src.data[0],
-           sizeof(int32_t) * size_t(rows) * size_t(src.cols));
-  return out;
-}
-
-static SonyArw6Plane sony_arw6_inv53_axis0(const SonyArw6Plane &low,
-                                           const SonyArw6Plane &high)
-{
-  sony_arw6_require(low.rows == high.rows && low.cols == high.cols);
-  SonyArw6Plane lo2(low.rows, low.cols);
-  for (int y = 0; y < low.rows; y++)
-    for (int x = 0; x < low.cols; x++)
-    {
-      const int32_t hp = high.at(y ? y - 1 : 0, x);
-      const int32_t hc = high.at(y, x);
-      lo2.at(y, x) = low.at(y, x) - sony_arw6_floor_shift(hp + hc + 2, 2);
+  const int h=ll.rows, w=ll.cols, n=lh.rows;
+  sony_arw6_require(h>0 && w>0 && hl.rows>=h && hh.rows==n &&
+                    (n==h || (high_first && n==h+1)) &&
+                    hl.cols==w && lh.cols==w && hh.cols==w);
+  SonyArw6Plane out(h+n,2*w);
+  std::vector<int32_t> scratch(size_t(w)*7);
+  int32_t *prev=scratch.data(), *cur=prev+2*w, *odd=cur+2*w, *even=odd+2*w;
+  auto horizontal=[&](const int32_t *lo,int y){
+    const auto hi=lo+w;
+    auto dst=out.row(y);
+    even[0]=lo[0]-sony_arw6_floor_shift(2LL*hi[0]+2,2);
+    for(int x=1;x<w;++x)
+      even[x]=lo[x]-sony_arw6_floor_shift(hi[x-1]+hi[x]+2,2);
+    for(int x=0;x<w-1;++x){
+      dst[2*x]=even[x];
+      dst[2*x+1]=hi[x]+sony_arw6_floor_shift(even[x]+even[x+1],1);
     }
-
-  SonyArw6Plane out(low.rows * 2, low.cols);
-  for (int y = 0; y < low.rows; y++)
-    for (int x = 0; x < low.cols; x++)
-    {
-      const int32_t ln = lo2.at(y + 1 < low.rows ? y + 1 : y, x);
-      const int32_t hi2 =
-          high.at(y, x) + sony_arw6_floor_shift(lo2.at(y, x) + ln, 1);
-      out.at(y * 2, x) = lo2.at(y, x);
-      out.at(y * 2 + 1, x) = hi2;
+    dst[2*w-2]=even[w-1];
+    dst[2*w-1]=hi[w-1]+even[w-1];
+  };
+  for(int y=0;y<h;++y){
+    int a=high_first?y:std::max(0,y-1);
+    int b=high_first?std::min(n-1,y+1):y;
+    for(int k=0;k<2;++k){
+      const auto &detail=k?hh:lh;
+      const auto l=(k?hl:ll).row(y), u=detail.row(a), v=detail.row(b);
+      auto dst=cur+k*w;
+      for(int x=0;x<w;++x)
+        dst[x]=l[x]-sony_arw6_floor_shift(u[x]+v[x]+2,2);
+      if(y || high_first){
+        const auto before=y?prev+k*w:dst;
+        auto o=odd+k*w;
+        for(int x=0;x<w;++x)o[x]=u[x]+sony_arw6_floor_shift(before[x]+dst[x],1);
+      }
     }
-  return out;
-}
-
-static SonyArw6Plane sony_arw6_inv53_axis1(const SonyArw6Plane &low,
-                                           const SonyArw6Plane &high)
-{
-  sony_arw6_require(low.rows == high.rows && low.cols == high.cols);
-  SonyArw6Plane lo2(low.rows, low.cols);
-  for (int y = 0; y < low.rows; y++)
-    for (int x = 0; x < low.cols; x++)
-    {
-      const int32_t hp = high.at(y, x ? x - 1 : 0);
-      const int32_t hc = high.at(y, x);
-      lo2.at(y, x) = low.at(y, x) - sony_arw6_floor_shift(hp + hc + 2, 2);
-    }
-
-  SonyArw6Plane out(low.rows, low.cols * 2);
-  for (int y = 0; y < low.rows; y++)
-    for (int x = 0; x < low.cols; x++)
-    {
-      const int32_t ln = lo2.at(y, x + 1 < low.cols ? x + 1 : x);
-      const int32_t hi2 =
-          high.at(y, x) + sony_arw6_floor_shift(lo2.at(y, x) + ln, 1);
-      out.at(y, x * 2) = lo2.at(y, x);
-      out.at(y, x * 2 + 1) = hi2;
-    }
-  return out;
-}
-
-static SonyArw6Plane sony_arw6_inv53_axis0_high_leading(
-    const SonyArw6Plane &low, const SonyArw6Plane &high)
-{
-  sony_arw6_require(low.cols == high.cols);
-  sony_arw6_require(high.rows == low.rows || high.rows == low.rows + 1);
-  SonyArw6Plane lo2(low.rows, low.cols);
-  SonyArw6Plane hi2(high.rows, high.cols);
-
-  if (high.rows == low.rows + 1)
-  {
-    for (int y = 0; y < low.rows; y++)
-      for (int x = 0; x < low.cols; x++)
-        lo2.at(y, x) =
-            low.at(y, x) -
-            sony_arw6_floor_shift(high.at(y, x) + high.at(y + 1, x) + 2, 2);
-
-    for (int x = 0; x < high.cols; x++)
-    {
-      hi2.at(0, x) = high.at(0, x) + lo2.at(0, x);
-      hi2.at(high.rows - 1, x) = high.at(high.rows - 1, x) +
-                                 lo2.at(low.rows - 1, x);
-    }
-    for (int y = 1; y < high.rows - 1; y++)
-      for (int x = 0; x < high.cols; x++)
-        hi2.at(y, x) = high.at(y, x) +
-                       sony_arw6_floor_shift(lo2.at(y - 1, x) +
-                                                 lo2.at(y, x),
-                                             1);
-
-    SonyArw6Plane out(low.rows * 2 + 1, low.cols);
-    for (int y = 0; y < low.rows; y++)
-    {
-      memcpy(out.row(y * 2), hi2.row(y), sizeof(int32_t) * size_t(low.cols));
-      memcpy(out.row(y * 2 + 1), lo2.row(y),
-             sizeof(int32_t) * size_t(low.cols));
-    }
-    memcpy(out.row(out.rows - 1), hi2.row(hi2.rows - 1),
-           sizeof(int32_t) * size_t(low.cols));
-    return out;
+    if(y || high_first)horizontal(odd,high_first?2*y:2*y-1);
+    horizontal(cur,2*y+int(high_first));
+    std::swap(cur,prev);
   }
-
-  for (int y = 0; y < low.rows; y++)
-    for (int x = 0; x < low.cols; x++)
-    {
-      const int next_y = y + 1 < high.rows ? y + 1 : y;
-      lo2.at(y, x) =
-          low.at(y, x) -
-          sony_arw6_floor_shift(high.at(y, x) + high.at(next_y, x) + 2, 2);
+  if(!high_first || n>h){
+    for(int k=0;k<2;++k){
+      auto last=(k?hh:lh).row(n-1);
+      for(int x=0;x<w;++x)odd[k*w+x]=last[x]+prev[k*w+x];
     }
-  for (int x = 0; x < high.cols; x++)
-    hi2.at(0, x) = high.at(0, x) + lo2.at(0, x);
-  for (int y = 1; y < high.rows; y++)
-    for (int x = 0; x < high.cols; x++)
-      hi2.at(y, x) =
-          high.at(y, x) +
-          sony_arw6_floor_shift(lo2.at(y - 1, x) + lo2.at(y, x), 1);
-
-  SonyArw6Plane out(low.rows * 2, low.cols);
-  for (int y = 0; y < low.rows; y++)
-  {
-    memcpy(out.row(y * 2), hi2.row(y), sizeof(int32_t) * size_t(low.cols));
-    memcpy(out.row(y * 2 + 1), lo2.row(y),
-           sizeof(int32_t) * size_t(low.cols));
+    horizontal(odd,h+n-1);
   }
   return out;
 }
@@ -1176,10 +1104,7 @@ static SonyArw6Plane sony_arw6_synthesize_level(const SonyArw6Plane &ll,
     lh.at(h - 1, x) = sub0.at(h, x);
     hh.at(h - 1, x) = sub1.at(h, x);
   }
-  SonyArw6Plane low_horizontal = sony_arw6_inv53_axis0(ll, lh);
-  SonyArw6Plane high_horizontal =
-      sony_arw6_inv53_axis0(sony_arw6_head_rows(sub0, h), hh);
-  return sony_arw6_inv53_axis1(low_horizontal, high_horizontal);
+  return sony_arw6_lift_rows(ll, sub0, lh, hh, false);
 }
 
 static SonyArw6Plane sony_arw6_synthesize_guard_group1(
@@ -1206,11 +1131,7 @@ static SonyArw6Plane sony_arw6_synthesize_guard_group1(
     hh.at(h, x) = sub1.at(h + 1, x);
   }
 
-  SonyArw6Plane low_horizontal =
-      sony_arw6_inv53_axis0_high_leading(ll, lh);
-  SonyArw6Plane high_horizontal =
-      sony_arw6_inv53_axis0_high_leading(hl, hh);
-  return sony_arw6_inv53_axis1(low_horizontal, high_horizontal);
+  return sony_arw6_lift_rows(ll, hl, lh, hh, true);
 }
 
 static SonyArw6Plane sony_arw6_synthesize_guard_group2(
@@ -1240,11 +1161,7 @@ static SonyArw6Plane sony_arw6_synthesize_guard_group2(
       hh.at(y, x) = sub2.at(y + 1, x);
     }
 
-  SonyArw6Plane low_horizontal =
-      sony_arw6_inv53_axis0_high_leading(ll, lh);
-  SonyArw6Plane high_horizontal =
-      sony_arw6_inv53_axis0_high_leading(hl, hh);
-  return sony_arw6_inv53_axis1(low_horizontal, high_horizontal);
+  return sony_arw6_lift_rows(ll, hl, lh, hh, true);
 }
 
 static SonyArw6Plane sony_arw6_synthesize_guard_group3(
@@ -1278,9 +1195,7 @@ static SonyArw6Plane sony_arw6_synthesize_guard_group3(
       hh.at(y, x) = sub2.at(y + 3, x);
     }
 
-  SonyArw6Plane low_horizontal = sony_arw6_inv53_axis0(ll, lh);
-  SonyArw6Plane high_horizontal = sony_arw6_inv53_axis0(hl, hh);
-  return sony_arw6_inv53_axis1(low_horizontal, high_horizontal);
+  return sony_arw6_lift_rows(ll, hl, lh, hh, false);
 }
 
 static SonyArw6Plane sony_arw6_synthesize_level_stride(
@@ -1324,9 +1239,7 @@ static SonyArw6Plane sony_arw6_synthesize_level_stride(
     }
   }
 
-  SonyArw6Plane low_horizontal = sony_arw6_inv53_axis0(ll, lh);
-  SonyArw6Plane high_horizontal = sony_arw6_inv53_axis0(hl, hh);
-  return sony_arw6_inv53_axis1(low_horizontal, high_horizontal);
+  return sony_arw6_lift_rows(ll, hl, lh, hh, false);
 }
 
 static SonyArw6Plane sony_arw6_final_green(const SonyArw6Plane &ll,
@@ -1339,60 +1252,36 @@ static SonyArw6Plane sony_arw6_final_green(const SonyArw6Plane &ll,
   sony_arw6_require(detail.cols == w &&
                     detail.rows >= 8 + std::max(0, h - top_rows));
 
-  SonyArw6Plane selected(h, w);
-  for (int y = 0; y < h; y++)
-  {
-    const int src_y = y < top_rows ? y : y + 8 - top_rows;
-    for (int x = 0; x < w; x++)
-      selected.at(y, x) = detail.at(src_y, x);
-  }
-
-  SonyArw6Plane odd_green(h, w);
-  for (int y = 0; y < h; y++)
-  {
-    const int prev_y = y ? y - 1 : y;
-    for (int x = 0; x < w; x++)
-    {
-      int32_t pred;
-      if (x + 1 < w)
-        pred = sony_arw6_floor_shift(
-            selected.at(y, x + 1) + selected.at(prev_y, x) +
-                selected.at(y, x) + selected.at(prev_y, x + 1),
-            2);
-      else
-        pred = sony_arw6_floor_shift(
-            (selected.at(prev_y, x) + selected.at(y, x)) * 2, 2);
-      odd_green.at(y, x) =
-          sony_arw6_floor_shift(int64_t(2) * ll.at(y, x) - pred, 1);
+  // Reconstruct the two adjacent odd rows needed by the even samples.
+  // Refer directly to the selected detail rows, including the guarded top.
+  auto src = [&](int y){ return detail.row(y < top_rows ? y : y + 8 - top_rows); };
+  auto odd = [&](int y, int32_t *dst){
+    auto cur=src(y), prev=src(y ? y-1 : y);
+    auto base=ll.row(y);
+    for(int x=0;x<w;++x){
+      const int r=x+1<w ? x+1 : x;
+      const auto pred=sony_arw6_floor_shift(cur[r]+prev[x]+cur[x]+prev[r],2);
+      dst[x]=sony_arw6_floor_shift(int64_t(2)*base[x]-pred,1);
     }
-  }
-
-  SonyArw6Plane even_green(h, w);
-  for (int y = 0; y < h; y++)
-  {
-    const int next_y = y + 1 < h ? y + 1 : y;
-    even_green.at(y, 0) =
-        selected.at(y, 0) +
-        sony_arw6_floor_shift((odd_green.at(y, 0) + odd_green.at(next_y, 0)) *
-                                  int64_t(2),
-                              2);
-    for (int x = 1; x < w; x++)
-      even_green.at(y, x) =
-          selected.at(y, x) +
-          sony_arw6_floor_shift(odd_green.at(y, x - 1) +
-                                    odd_green.at(next_y, x - 1) +
-                                    odd_green.at(next_y, x) +
-                                    odd_green.at(y, x),
-                                2);
-  }
-
+  };
   SonyArw6Plane out(h, w * 2);
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++)
-    {
-      out.at(y, x * 2) = even_green.at(y, x);
-      out.at(y, x * 2 + 1) = odd_green.at(y, x);
+  if(!h || !w)return out;
+  std::vector<int32_t> rows(2*w);
+  int32_t *cur=rows.data(), *next=cur+w;
+  odd(0,cur);
+  for(int y=0;y<h;++y){
+    if(y+1<h)odd(y+1,next);
+    const auto below=y+1<h ? next : cur;
+    auto row=src(y);
+    auto dst=out.row(y);
+    dst[0]=row[0]+sony_arw6_floor_shift(int64_t(cur[0])+below[0],1);
+    dst[1]=cur[0];
+    for(int x=1;x<w;++x){
+      dst[2*x]=row[x]+sony_arw6_floor_shift(cur[x-1]+below[x-1]+below[x]+cur[x],2);
+      dst[2*x+1]=cur[x];
     }
+    std::swap(cur,next);
+  }
   return out;
 }
 

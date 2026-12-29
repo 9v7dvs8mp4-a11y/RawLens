@@ -116,6 +116,7 @@ std::wstring QualityName(int q) {
     case 11: return L"DHT";
     case 12: return L"AAHD";
     case 13: return L"RCD";
+    case 14: return L"边缘导向  (DirectCompute 快速)";
     default: return L"DHT";
     }
 }
@@ -881,11 +882,11 @@ HMENU App::BuildMenu(int group){
         add('S',L"捕获锐化",cfg_.sharpen);
         line();
         add(CYCLE_QUALITY,L"切换去马赛克算法",false,cfg_.demosaic);
-        for(int q:{11,13,12,4,3,2,0}){
+        for(int q:{11,13,14,12,4,3,2,0}){
+            if(q==14&&(!gpu||PreferCuda()))continue;
             std::wstring name=QualityName(q);
-            if(q==11 && gpu&&!PreferCuda())name=L"边缘导向  /  CPU DHT";
-            if(q==13)name+=L"  (CUDA)";
-            add(QUALITY+q,name,cfg_.demosaicQuality==q,cfg_.demosaic&&(q!=13||(gpu&&PreferCuda())));
+            if((q==11||q==13)&&gpu)name+=PreferCuda()?L"  (CUDA)":L"  (DirectCompute)";
+            add(QUALITY+q,name,cfg_.demosaicQuality==q,cfg_.demosaic&&(q!=13||gpu));
         }
         line();
         add('U',L"CR3 显存直连（实验）",gpu&&cfg_.crx,gpu&&bool(ComputeDevice()));
@@ -1134,7 +1135,7 @@ void App::Execute(int cmd){
         SaveConfig();Toast(L"已恢复默认快捷键");return;
     }
     if(cmd==OPEN_MENUS){ShowMenu(6);return;}
-    if(cmd>=QUALITY && cmd<=QUALITY+13){SetQuality(cmd-QUALITY);return;}
+    if(cmd>=QUALITY && cmd<=QUALITY+14){SetQuality(cmd-QUALITY);return;}
     switch(cmd){
     case SHOW_AF:
         cfg_.showFocus=!cfg_.showFocus;SaveConfig();
@@ -1757,6 +1758,7 @@ DecodeOptions App::Options() const {
     DecodeOptions o;
     o.demosaic = cfg_.demosaic;
     o.quality = cfg_.demosaicQuality;
+    if(o.quality==14 && (!cfg_.cuda || PreferCuda() || !ComputeDevice()))o.quality=11;
     o.noiseReduction = cfg_.noiseReduction;
     o.nrThreshold = cfg_.nrThreshold;
     o.sharpen = cfg_.sharpen;
@@ -1804,11 +1806,11 @@ std::vector<std::pair<std::wstring, std::wstring>> App::BuildBasicRows() const {
         auto &af=image_->exif.focus;
         if(cfg_.visible(4))out.emplace_back(L"对焦记录",af.empty()?L"无可用位置":(af.front().confirmed?L"合焦区域 × ":L"参考位置 × ")+std::to_wstring(af.size()));
         if(image_->exif.embeddedPreview){
-            out.emplace_back(L"解码引擎",L"机内 JPEG 预览 · RAW 压缩暂不支持");
+            out.emplace_back(L"解码引擎",L"机内 JPEG 预览 · NEF 解包失败，请检查原片完整性");
         }else{
         int usedQ = image_->quality >= 0 ? image_->quality : cfg_.demosaicQuality;
         std::wstring qn = usedQ==90 ? L"X-Trans" : usedQ==91?L"边缘导向":QualityName(usedQ);
-        if (cfg_.demosaicQuality == 13 && usedQ == 12) qn += L"（RCD 需 CUDA）";
+        if (cfg_.demosaicQuality == 13 && usedQ == 12) qn += L"（RCD 已回退）";
         std::wstring engine = image_->directCompute ? L"DirectCompute · "+qn : image_->cuda
                                   ? (L"CUDA · " + GetCudaInfo().name + L" · " + qn)
                                   : (L"CPU · OpenMP " + qn);
@@ -2596,17 +2598,15 @@ void App::CycleQuality() {
             break;
         }
     }
-    if((!cfg_.cuda || !PreferCuda()) && next==13)next=12;
+    if((!cfg_.cuda || !GpuAvailable()) && next==13)next=12;
     SetQuality(next);
 }
 
 void App::SetQuality(int next) {
-    bool readyForCompute=!PreferCuda()&&bool(ComputeDevice());
     cfg_.demosaicQuality = next;
     cfg_.Save(configPath_);
-    if(next==11&&cfg_.cuda&&readyForCompute)Toast(L"GPU 边缘导向去马赛克");
-    else if (next == 13 && (!cfg_.cuda || !PreferCuda()))
-        Toast(L"RCD 需要 CUDA，当前 CPU 将使用 AAHD（重解码当前图）");
+    if (next == 13 && (!cfg_.cuda || !GpuAvailable()))
+        Toast(L"RCD 需要 GPU，当前 CPU 将使用 AAHD（重解码当前图）");
     else
         Toast(std::wstring(L"去马赛克算法：") + QualityName(next) + L"（重解码当前图）");
     ReloadCurrent();
@@ -2622,8 +2622,8 @@ void App::ToggleGpu() {
     cfg_.Save(configPath_);
     if(!cfg_.cuda)Toast(L"GPU 解码已关闭，使用 CPU");
     else if(!cfg_.demosaic||cfg_.noiseReduction||
-            (cfg_.demosaicQuality!=11&&(!PreferCuda()||
-             (cfg_.demosaicQuality!=3&&cfg_.demosaicQuality!=13))))
+            (cfg_.demosaicQuality!=14&&cfg_.demosaicQuality!=11&&cfg_.demosaicQuality!=13&&
+             (!PreferCuda()||cfg_.demosaicQuality!=3)))
         Toast(L"GPU 解码已启用，当前选项使用 CPU，可在解码菜单切换算法");
     else Toast(L"GPU 解码已启用 · "+(PreferCuda()?GetCudaInfo().name:ComputeName()));
     ReloadCurrent();

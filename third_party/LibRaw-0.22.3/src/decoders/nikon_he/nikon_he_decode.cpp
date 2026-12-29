@@ -100,28 +100,22 @@ HeDecodeResult decode_nikon_he_image(
             remaining -= 6;
         }
     }
-    (void)n_walked;
+    // RawLens: each precinct covers four Bayer rows. Never enqueue an
+    // incomplete tile: later tile readers require valid precinct pointers.
+    // The final 64-row tile can be partial (Z8 FX has 1380 precincts).
+    if (n_walked < (image_height + 3) / 4) return result;
 
     const size_t coeff_count =
         static_cast<size_t>(n_tiles) * kStripesPerTile * stripe_ints;
-    std::vector<int32_t> tile_coeff_buf(coeff_count, 0);
-    // RawLens: only L and H are live after the first merge. Pack rows
-    // contiguously across tile boundaries (step 2 reads adjacent rows).
+    std::unique_ptr<int32_t[]> tile_coeff_buf(new int32_t[coeff_count]);
+    // Step 2 needs the preceding H and following L row. Recompute those
+    // halos from immutable coefficients instead of storing a frame of L/H.
     const int merged_stride = 2 * kband;
     if (kband < image_width / 2) return result;
-    // Step 1 writes every active element before the implicit OpenMP barrier.
-    std::unique_ptr<int32_t[]> step1_scratch(new int32_t[
-        static_cast<size_t>(n_tiles) * kStripesPerTile * merged_stride]);
-    // A one-row tail has no complete Bayer pair. The previous stripe
-    // still sees a zero neighbour, as in the original padded workspace.
-    if (image_height % 64 == 1)
-        std::fill_n(step1_scratch.get()+size_t(n_tiles-1)*kStripesPerTile*merged_stride,
-                    merged_stride,0);
-    std::vector<int32_t> overflow(static_cast<size_t>(2 * stripe_ints), 0);
-
+    const int workers = std::min(n_tiles,openmp_max_threads());
+    const size_t worker_stride = size_t(kStripesPerTile+2)*merged_stride;
+    std::unique_ptr<int32_t[]> merged(new int32_t[workers*worker_stride]);
     const int loop_n_tiles = n_tiles;
-    std::atomic<int> tiles_decoded{0};
-    std::atomic<int> total_precincts{0};
     const auto ticket = rawlens_job::current();
     std::atomic<bool> ok{true};
 
@@ -134,170 +128,66 @@ HeDecodeResult decode_nikon_he_image(
         PrecinctPredecessorState pred_state;
         pred_state.init(config);
 
-#if defined(__APPLE__)
-        // Apple Clang OpenMP allows only one `omp ordered` region in this
-        // loop. Entropy decode stays outside that region; every iteration
-        // still enters it so a failed tile cannot stall later IDWT work.
+        // Separate stripe ownership eliminates the ordered hand-off.
+        // The OpenMP barrier publishes the completed stripes to step 1.
 #if defined(_OPENMP)
-#pragma omp for ordered schedule(dynamic, 1)
+#pragma omp for schedule(dynamic, 1)
 #endif
-        for (int t = 0; t < loop_n_tiles; t++) {
+        for (int t = 0; t < loop_n_tiles; ++t) {
             if (ticket.stale()) ok.store(false, std::memory_order_relaxed);
-            const bool skip_tile = !ok.load(std::memory_order_relaxed);
-            bool decoded = false;
-            int prec_count = 0;
-            const bool is_first = (t == 0);
-            const bool is_last = (t == n_tiles - 1);
-
-            if (!skip_tile) {
-                pred_state.reset_for_new_tile();
-                const int tile_prec_base = t * 16;
-                for (int p = 0; p < kPrecinctsPerTile; ++p) {
-                    const int file_idx = tile_prec_base + p;
-                    if (file_idx >= n_file_precincts || !prec_ptrs[static_cast<size_t>(file_idx)]) {
-                        break;
-                    }
-                    prec_count++;
-                }
-
-                decoded = decode_tile_entropy_horizontal(
-                    prec_ptrs.data() + tile_prec_base,
-                    prec_sizes.data() + tile_prec_base,
-                    image_width, config, pred_state, predict_lut,
-                    scratch, store, prec_count);
-            }
-
-#if defined(_OPENMP)
-#pragma omp ordered
-#endif
-            {
-                if (skip_tile || !decoded || !ok.load(std::memory_order_relaxed)) {
-                    ok.store(false, std::memory_order_relaxed);
-                } else {
-                    apply_tile_vertical_idwt(
-                        config, store, tile_coeff_buf.data(), t,
-                        overflow.data(), is_first, is_last, scratch);
-                    tiles_decoded.fetch_add(1, std::memory_order_relaxed);
-                    total_precincts.fetch_add(prec_count, std::memory_order_relaxed);
-                }
-            }
-        }
-#else
-        // Windows / other OpenMP: keep the original two-region shape so the
-        // fail-fast continue path stays identical to the validated decoder.
-#if defined(_OPENMP)
-#pragma omp for ordered schedule(dynamic, 1)
-#endif
-        for (int t = 0; t < loop_n_tiles; t++) {
-            if (ticket.stale()) ok.store(false, std::memory_order_relaxed);
-            if (!ok.load(std::memory_order_relaxed)) {
-#if defined(_OPENMP)
-#pragma omp ordered
-#endif
-                { /* keep ordered sequence even on a failed tile */ }
+            if (!ok.load(std::memory_order_relaxed)) continue;
+            pred_state.reset_for_new_tile();
+            const int base=t*16;
+            const int count=std::min(kPrecinctsPerTile,n_walked-base);
+            if (!decode_tile_entropy_horizontal(
+                prec_ptrs.data()+base,prec_sizes.data()+base,
+                image_width,config,pred_state,predict_lut,scratch,store,count)) {
+                ok.store(false,std::memory_order_relaxed);
                 continue;
             }
-
-            pred_state.reset_for_new_tile();
-            const bool is_first = (t == 0);
-            const bool is_last = (t == n_tiles - 1);
-            const int tile_prec_base = t * 16;
-            int prec_count = 0;
-            for (int p = 0; p < kPrecinctsPerTile; ++p) {
-                const int file_idx = tile_prec_base + p;
-                if (file_idx >= n_file_precincts || !prec_ptrs[static_cast<size_t>(file_idx)]) {
-                    break;
-                }
-                prec_count++;
-            }
-
-            const bool decoded = decode_tile_entropy_horizontal(
-                prec_ptrs.data() + tile_prec_base,
-                prec_sizes.data() + tile_prec_base,
-                image_width, config, pred_state, predict_lut,
-                scratch, store, prec_count);
-
-#if defined(_OPENMP)
-#pragma omp ordered
-#endif
-            {
-                if (!decoded || !ok.load(std::memory_order_relaxed)) {
-                    ok.store(false, std::memory_order_relaxed);
-                } else {
-                    apply_tile_vertical_idwt(
-                        config, store, tile_coeff_buf.data(), t,
-                        overflow.data(), is_first, is_last, scratch);
-                    tiles_decoded.fetch_add(1, std::memory_order_relaxed);
-                    total_precincts.fetch_add(prec_count, std::memory_order_relaxed);
-                }
-            }
+            apply_tile_vertical_idwt(config,store,tile_coeff_buf.get(),t,
+                                     nullptr,t==0,t==n_tiles-1,scratch);
         }
-#endif
     }
 
-    if (!ok.load(std::memory_order_relaxed)) {
-        result.tiles_decoded = tiles_decoded.load();
-        result.total_precincts = total_precincts.load();
-        return result;
-    }
+    if (!ok.load(std::memory_order_relaxed)) return result;
 
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for num_threads(workers) schedule(dynamic, 1)
 #endif
-    for (int t = 0; t < loop_n_tiles; t++) {
-        const bool is_first = (t == 0);
-        const bool is_last = (t == n_tiles - 1);
-        const int w_rows = tile_working_rows(image_height, t, n_tiles);
-        const int w_cols = image_width / 2;
-
-        int32_t* tile_stripes = tile_coeff_buf.data()
-            + static_cast<size_t>(t) * kStripesPerTile * stripe_ints;
-        const int32_t* p1 = tile_stripes + kband;
-        const int32_t* p2_orig = tile_stripes;
-        const int32_t* p3 = tile_stripes + 3 * kband;
-        const int32_t* p4 = tile_stripes + 2 * kband;
-
-        int32_t* step1_L = step1_scratch.get()
-            + static_cast<size_t>(t) * kStripesPerTile * merged_stride;
-        int32_t* step1_H = step1_L + kband;
-
-        step1_merge_4_to_2(p1, p2_orig, p3, p4,
-                           w_rows, w_cols,
-                           stripe_ints, stripe_ints,
-                           step1_L, step1_H,
-                           merged_stride,
-                           is_first, is_last);
-    }
-
+    for(int t=0;t<n_tiles;++t){
+        if(ticket.stale()){ok.store(false,std::memory_order_relaxed);continue;}
+        int worker=0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(dynamic, 1)
+        worker=omp_get_thread_num();
 #endif
-    for (int t = 0; t < loop_n_tiles; t++) {
-        const bool is_first = (t == 0);
-        const bool is_last = (t == n_tiles - 1);
-        const int w_rows = tile_working_rows(image_height, t, n_tiles);
-        const int w_cols = image_width / 2;
-
-        int32_t* tile_stripes = tile_coeff_buf.data()
-            + static_cast<size_t>(t) * kStripesPerTile * stripe_ints;
-        const int32_t* p1 = tile_stripes + kband;
-        const int32_t* p4 = tile_stripes + 2 * kband;
-        int32_t* step1_L = step1_scratch.get()
-            + static_cast<size_t>(t) * kStripesPerTile * merged_stride;
-        int32_t* step1_H = step1_L + kband;
-        const int tile_row_start = t * 64;
-
-        step2_bayer_rows(p1, step1_L, step1_H, p4,
-                         w_rows, w_cols,
-                         stripe_ints, merged_stride,
-                         lut, out_bayer,
-                         image_width, tile_row_start,
-                         is_first, is_last);
+        const int rows=tile_working_rows(image_height,t,n_tiles);
+        if(!rows)continue;
+        const int first=t*kStripesPerTile;
+        const int above=t!=0;
+        const int below=first+rows<image_height/2;
+        const int start=first-above;
+        const int end=first+rows+below;
+        const int32_t* src=tile_coeff_buf.get()+size_t(start)*stripe_ints;
+        int32_t* tmp=merged.get()+worker*worker_stride;
+        // For a single unpaired final row keep the original zero neighbour.
+        if(!below && t+1<n_tiles)
+            std::fill_n(tmp+(end-start)*merged_stride,merged_stride,0);
+        step1_merge_4_to_2(src+kband,src,src+3*kband,src+2*kband,
+            end-start,image_width/2,stripe_ints,stripe_ints,tmp,tmp+kband,
+            merged_stride,start==0,end==image_height/2 && image_height%64!=1);
+        src+=above*stripe_ints;
+        tmp+=above*merged_stride;
+        step2_bayer_rows(src+kband,tmp,tmp+kband,src+2*kband,
+            rows,image_width/2,stripe_ints,merged_stride,lut,out_bayer,
+            image_width,t*64,t==0,t+1==n_tiles);
     }
+    if(!ok.load(std::memory_order_relaxed))return result;
 
     result.success = true;
-    result.tiles_decoded = tiles_decoded.load();
-    result.total_precincts = total_precincts.load();
+    result.tiles_decoded = n_tiles;
+    for(int t=0;t<n_tiles;++t)
+        result.total_precincts += std::min(kPrecinctsPerTile,n_walked-t*16);
     return result;
 }
 

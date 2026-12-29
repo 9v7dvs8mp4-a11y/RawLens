@@ -1661,7 +1661,10 @@ extern "C" __global__ void k_xt_green(const unsigned short* raw,int w,int h,Mosa
         if(!span)continue;
         bool pair=d[0]&&d[1];
         float est=pair?float(v[0]*d[1]+v[1]*d[0])/span:float(v[0]+v[1]);
-        float wt=pair?1.f/(span*(96.f+fabsf(float(v[1]-v[0])))):1.f/(span*8192.f);
+        float wt=pair?1.f/(span*span*span*(96.f+fabsf(float(v[1]-v[0])))):1.f/(span*8192.f);
+        // Use the sampled channel only where its value agrees with local green.
+        float delta=float(raw[i])-est, spanG=fabsf(float(v[1]-v[0]));
+        if(pair)est+=delta*.8f*fmaxf(0.f,1.f-fabsf(delta)/(96.f+.055f*est+.5f*spanG));
         sum+=wt*est; weights+=wt;
     }
     green[i]=weights>0?clip16(int(sum/weights+.5f)):raw[i];
@@ -1674,7 +1677,8 @@ extern "C" __global__ void k_xt_rgb(const unsigned short* raw,const unsigned sho
     if(x>=w||y>=h)return;
     int i=y*w+x, own=phase6(m,x,y),G=green[i];
     float diff[3]={},wt[3]={};
-    for(int dy=-3;dy<=3;dy++)for(int dx=-3;dx<=3;dx++){
+    for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++){
+
         int u=x+dx,v=y+dy;
         if(u<0||v<0||u>=w||v>=h)continue;
         int ch=phase6(m,u,v);

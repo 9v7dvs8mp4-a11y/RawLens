@@ -1646,7 +1646,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     P.use_camera_matrix = opt.colorMode == 1 ? 1 : 0;
     // LibRaw 没有 RCD；CPU 回退时用同级别高质量 AAHD，而不是被 LibRaw
     // 静默降级为 AHD。实际生效的算法记录在 ImageData::quality。
-    P.user_qual = (opt.quality == 13) ? 12 : opt.quality;
+    P.user_qual = (opt.quality == 13) ? 12 : opt.quality==14 ? 11 : opt.quality;
     P.no_auto_bright = 1;   // 白点由自定义百分位色调映射决定
     P.highlight = 2;        // 高光通道混合，保留高光色彩而不是硬裁切
     P.threshold = opt.noiseReduction ? (float)opt.nrThreshold : 0.0f;
@@ -1657,7 +1657,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     int r = raw->open_file(path.c_str());
     double t1 = NowMs();
     if (r != LIBRAW_SUCCESS) {
-        err = std::wstring(L"无法打开 RAW: ") + WidenUtf8(libraw_strerror(r));
+        err = std::wstring(path.size()>4 && !_wcsicmp(path.c_str()+path.size()-4,L".nef") ? L"无法打开 NEF，请检查文件是否完整或已下载到本机。详情 " : L"无法打开 RAW: ") + WidenUtf8(libraw_strerror(r));
         return false;
     }
     if (cancelGen && cancelGen->load() != myGen) { err = L"cancelled"; return false; }
@@ -1671,7 +1671,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
         io.raw_color = 0;
     }
     const bool dual = opt.colorMode == 1 && profile::dual(*raw);
-    // CRX has four independent planes. Extra workers only contend at barriers.
+    // Four plane workers. The foreground C-RAW decoder may also read independent subbands ahead.
     int priorThreads = omp_get_max_threads();
     if (path.size()>=4 && !_wcsicmp(path.c_str()+path.size()-4,L".cr3")) omp_set_num_threads(std::min(4, priorThreads));
     const char* backend=std::getenv("RAWLENS_CRX");
@@ -1695,14 +1695,14 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
     if(sz.left_margin+sz.width>sz.raw_width||sz.width==sz.raw_width||
        (sz.raw_pitch&&sz.raw_pitch!=2*sz.raw_width))direct=false;
     EnableCrx(allowResident&&crx,direct?raw.get():nullptr);
-    try {rawlens_job::Scope scope(cancelGen,myGen);r = raw->unpack();}catch(...){EndCrx();omp_set_num_threads(priorThreads);throw;}
+    try {rawlens_job::Scope scope(cancelGen,myGen,lowPriority);r = raw->unpack();}catch(...){EndCrx();omp_set_num_threads(priorThreads);throw;}
     EndCrx();
     omp_set_num_threads(priorThreads);
     if (cancelGen && cancelGen->load()!=myGen) {err=L"cancelled";return false;}
     double t2 = NowMs();
-    // Unsupported Nikon compression can still contain a full size JPEG.
+    // Unsupported or damaged Nikon streams can still contain a full size JPEG.
     // unpack() recycles metadata on failure, so open the container again.
-    if(r==LIBRAW_FILE_UNSUPPORTED && path.size()>4 && !_wcsicmp(path.c_str()+path.size()-4,L".nef") && (!cancelGen || cancelGen->load()==myGen)){
+    if((r==LIBRAW_FILE_UNSUPPORTED || r==LIBRAW_DATA_ERROR || r==LIBRAW_IO_ERROR) && path.size()>4 && !_wcsicmp(path.c_str()+path.size()-4,L".nef") && (!cancelGen || cancelGen->load()==myGen)){
         auto preview=std::make_unique<LibRaw>();
         if(!preview->open_file(path.c_str()) && !preview->unpack_thumb()){
             auto &t=preview->imgdata.thumbnail;
@@ -1761,7 +1761,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
 
     // GPU 路径：黑电平/白平衡/AHD 或 DHT 去马赛克/高光混合/色彩矩阵/色调映射全部在 CUDA 上完成。
     // 不支持的传感器、选项或任何 CUDA 错误都静默回退到 CPU。
-    if (opt.cuda && (opt.quality == 3 || opt.quality == 11 || opt.quality == 13) &&
+    if (opt.cuda && (opt.quality == 3 || opt.quality == 11 || opt.quality == 14 || opt.quality == 13) &&
         !opt.noiseReduction) {
         double gpuProc = 0, gpuDisp = 0;
         std::wstring gpuErr;
@@ -1771,7 +1771,7 @@ static bool DecodeAttempt(bool allowResident,const std::wstring &path, const Dec
             ReleaseCrxSensor();raw.reset();
             return DecodeAttempt(false,path,opt,cancelGen,myGen,out,err,lowPriority);
         }
-        bool allowCompute=opt.quality==11 || (opt.xtrans && raw->imgdata.idata.filters==9);
+        bool allowCompute=opt.quality==14 || opt.quality==11 || opt.quality==13 || (opt.xtrans && raw->imgdata.idata.filters==9);
         if(cudaOk || (allowCompute && ComputeDecodeRaw(*raw,opt,cancelGen,myGen,correction,img,gpuProc,gpuDisp))) {
             double tEnd = NowMs();
             // CudaDecodeRaw 会用自己的 ImageData 替换 img，这里补回解析/解包耗时。

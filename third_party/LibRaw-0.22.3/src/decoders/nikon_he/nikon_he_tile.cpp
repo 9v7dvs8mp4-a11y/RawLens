@@ -151,7 +151,7 @@ void apply_tile_vertical_idwt(
         ver_st[k].x3_carry = scratch.x3_carry.data() + k * lift_st;
     }
 
-    if (!is_first_tile) {
+    if (overflow_carry && !is_first_tile) {
         std::memcpy(scratch.tile_buf.data(), overflow_carry,
                     static_cast<size_t>(2 * stripe_ints) * sizeof(int32_t));
     }
@@ -211,6 +211,25 @@ void apply_tile_vertical_idwt(
     int32_t* tile_out = tile_coeff_buf
                       + static_cast<size_t>(tile_index)
                           * kStripesPerTile * stripe_ints;
+    // RawLens parallel mode. In the first two stripes of a noninitial
+    // tile, the previous tile owns bands 0..2 and this tile owns band 3.
+    // x1_write_offset starts at 8, so vertical writes skip those stripes.
+    // No read of the neighbouring tile, and no overlapping writes.
+    if (!overflow_carry) {
+        const int prefix = is_first_tile ? 0 : 2 * stripe_ints;
+        const int end = kStripesPerTile * stripe_ints;
+        const auto src = scratch.tile_buf.data();
+        for (int i=0; i<prefix; i+=stripe_ints) {
+            const int start=i+3*kBand;
+            std::memcpy(tile_out+start,src+start,memcpy_st*sizeof(int32_t));
+        }
+        std::memcpy(tile_out+prefix,src+prefix,(end-prefix)*sizeof(int32_t));
+        if (!is_last_tile) {
+            for (int i=end; i<end+2*stripe_ints; i+=stripe_ints)
+                std::memcpy(tile_out+i,src+i,3*kBand*sizeof(int32_t));
+        }
+        return;
+    }
     std::memcpy(tile_out, scratch.tile_buf.data(),
                 static_cast<size_t>(kStripesPerTile * stripe_ints)
                 * sizeof(int32_t));

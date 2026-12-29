@@ -26,6 +26,25 @@ void LibRaw::unpacked_load_raw()
   read_shorts(raw_image, raw_width * raw_height);
   fseek(ifp, -2, SEEK_CUR); // avoid EOF error
   if (maximum < 0xffff || load_flags)
+  {
+    // Straight 16-bit CFA rows need validation only. Reduce in vector lanes,
+    // replay an exceptional row in the original order for error callbacks.
+    if (!load_flags && raw_pitch == 2u*raw_width && bits < 16)
+    {
+      for (row = 0; row < raw_height; ++row)
+      {
+        checkCancel();
+        if ((unsigned)(row-top_margin) >= height) continue;
+        const ushort *p = raw_image + size_t(row)*raw_width;
+        int last = std::min(int(raw_width),int(left_margin)+int(width));
+        unsigned rowBits = 0;
+        for (col=left_margin;col<last;++col) rowBits |= p[col];
+        if (rowBits >> bits)
+          for (col=left_margin;col<last;++col)
+            if (p[col] >> bits) derror();
+      }
+      return;
+    }
     for (row = 0; row < raw_height; row++)
     {
       checkCancel();
@@ -35,6 +54,7 @@ void LibRaw::unpacked_load_raw()
             (unsigned)(col - left_margin) < width)
           derror();
     }
+  }
 }
 
 void LibRaw::packed_load_raw()

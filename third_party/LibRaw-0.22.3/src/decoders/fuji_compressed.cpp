@@ -425,6 +425,27 @@ void LibRaw::copy_line_to_bayer(fuji_compressed_block *info, int cur_line, int c
 
 static inline void fuji_zerobits(fuji_compressed_block *info, int *count)
 {
+#if defined(__GNUC__)
+  // Leave at least one unread byte. Boundary transitions and fill bytes
+  // continue through the original reader.
+  if (info->cur_buf_size - info->cur_pos >= 4)
+  {
+    const uchar *p = info->cur_buf + info->cur_pos;
+    unsigned word = ((unsigned(p[0])<<24)|(p[1]<<16)|(p[2]<<8)|p[3]) << info->cur_bit;
+    if (word)
+    {
+      int n = __builtin_clz(word);
+      int used = info->cur_bit + n + 1;
+      if (used < 32)
+      {
+        *count = n;
+        info->cur_pos += used >> 3;
+        info->cur_bit = used & 7;
+        return;
+      }
+    }
+  }
+#endif
   uchar zero = 0;
   *count = 0;
   while (zero == 0)
@@ -450,6 +471,16 @@ static inline void fuji_read_code(fuji_compressed_block *info, int *data, int bi
   *data = 0;
   if (!bits_to_read)
     return;
+  if (info->cur_buf_size - info->cur_pos >= 4 && unsigned(bits_to_read)<=24)
+  {
+    const uchar *p = info->cur_buf + info->cur_pos;
+    unsigned word = (unsigned(p[0])<<24)|(p[1]<<16)|(p[2]<<8)|p[3];
+    *data = (word << info->cur_bit) >> (32-bits_to_read);
+    int used = info->cur_bit + bits_to_read;
+    info->cur_pos += used >> 3;
+    info->cur_bit = used & 7;
+    return;
+  }
   if (bits_to_read >= bits_left_in_byte)
   {
     do
@@ -475,11 +506,58 @@ static inline void fuji_read_code(fuji_compressed_block *info, int *data, int bi
 
 static inline int bitDiff(int value1, int value2)
 {
+#if defined(__GNUC__)
+  // Smallest k with count * 2^k >= sum, capped by the RAF format.
+  if (value1 <= value2) return 0;
+  if (value2 <= 0) return 15;
+  int k = __builtin_clz(unsigned(value2)) - __builtin_clz(unsigned(value1));
+  return k >= 15 ? 15 : k + ((unsigned(value2) << k) < unsigned(value1));
+#else
   int decBits = 0;
   if (value2 < value1)
     while (decBits <= 14 && (value2 << ++decBits) < value1)
       ;
   return decBits;
+#endif
+}
+
+// Both predictors use the same Rice code. Decode quotient and suffix
+// in one lookahead, leaving long runs and refills to the original reader.
+static inline int fuji_residual(fuji_compressed_block *info,
+    const fuji_compressed_params *params, const fuji_q_table *qt, const int_pair &g)
+{
+  int sample=0, code=0;
+#if defined(__GNUC__)
+  if (info->cur_buf_size-info->cur_pos>=4) {
+    const uchar *p=info->cur_buf+info->cur_pos;
+    unsigned word=((unsigned(p[0])<<24)|(p[1]<<16)|(p[2]<<8)|p[3]) << info->cur_bit;
+    int zeros=__builtin_clz(word|1u);
+    int k=bitDiff(g.value1,g.value2);
+    int used=zeros+1+k;
+    if (used+info->cur_bit<32 && zeros<params->max_bits-qt->raw_bits-1) {
+      unsigned suffix=(word>>(32-used)) & ((1u<<k)-1);
+      int next=info->cur_bit+used;
+      info->cur_pos+=next>>3;
+      info->cur_bit=next&7;
+      return (zeros<<k)+int(suffix);
+    }
+  }
+#endif
+  fuji_zerobits(info, &sample);
+
+  if (sample < params->max_bits - qt->raw_bits - 1)
+  {
+    int decBits = bitDiff(g.value1, g.value2);
+    fuji_read_code(info, &code, decBits);
+    code += sample << decBits;
+  }
+  else
+  {
+    fuji_read_code(info, &code, qt->raw_bits);
+    ++code;
+  }
+
+  return code;
 }
 
 static inline int fuji_decode_sample_even(fuji_compressed_block *info, const fuji_compressed_params *params,
@@ -489,7 +567,7 @@ static inline int fuji_decode_sample_even(fuji_compressed_block *info, const fuj
   // ushort decBits;
   int errcnt = 0;
 
-  int sample = 0, code = 0;
+  int code = 0;
   ushort *line_buf_cur = line_buf + pos;
   int Rb = line_buf_cur[-2 - params->line_width];
   int Rc = line_buf_cur[-3 - params->line_width];
@@ -522,27 +600,12 @@ static inline int fuji_decode_sample_even(fuji_compressed_block *info, const fuj
   else
     interp_val = Rd + Rc + 2 * Rb;
 
-  fuji_zerobits(info, &sample);
-
-  if (sample < params->max_bits - qt->raw_bits - 1)
-  {
-    int decBits = bitDiff(grads[gradient].value1, grads[gradient].value2);
-    fuji_read_code(info, &code, decBits);
-    code += sample << decBits;
-  }
-  else
-  {
-    fuji_read_code(info, &code, qt->raw_bits);
-    ++code;
-  }
+  code = fuji_residual(info, params, qt, grads[gradient]);
 
   if (code < 0 || code >= qt->total_values)
     ++errcnt;
 
-  if (code & 1)
-    code = -1 - code / 2;
-  else
-    code /= 2;
+  code = (code >> 1) ^ -(code & 1);
 
   grads[gradient].value1 += _abs(code);
   if (grads[gradient].value2 == params->min_value)
@@ -573,7 +636,7 @@ static inline int fuji_decode_sample_odd(fuji_compressed_block *info, const fuji
   int interp_val = 0;
   int errcnt = 0;
 
-  int sample = 0, code = 0;
+  int code = 0;
   ushort *line_buf_cur = line_buf + pos;
   int Ra = line_buf_cur[-1];
   int Rb = line_buf_cur[-2 - params->line_width];
@@ -604,27 +667,12 @@ static inline int fuji_decode_sample_odd(fuji_compressed_block *info, const fuji
   else
     interp_val = (Ra + Rg) >> 1;
 
-  fuji_zerobits(info, &sample);
-
-  if (sample < params->max_bits - qt->raw_bits - 1)
-  {
-    int decBits = bitDiff(grads[gradient].value1, grads[gradient].value2);
-    fuji_read_code(info, &code, decBits);
-    code += sample << decBits;
-  }
-  else
-  {
-    fuji_read_code(info, &code, qt->raw_bits);
-    ++code;
-  }
+  code = fuji_residual(info, params, qt, grads[gradient]);
 
   if (code < 0 || code >= qt->total_values)
     ++errcnt;
 
-  if (code & 1)
-    code = -1 - code / 2;
-  else
-    code /= 2;
+  code = (code >> 1) ^ -(code & 1);
 
   grads[gradient].value1 += _abs(code);
   if (grads[gradient].value2 == params->min_value)
